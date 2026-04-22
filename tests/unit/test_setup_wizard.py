@@ -42,6 +42,7 @@ def test_check_and_setup_non_interactive_returns_true_when_required_values_exist
     monkeypatch.setattr(setup_wizard, "ENV_EXAMPLE", tmp_path / ".env.example")
     monkeypatch.setattr(setup_wizard, "_is_interactive", lambda: False)
     monkeypatch.setattr(setup_wizard, "_verify_cloudmail", lambda: True)
+    monkeypatch.setattr(setup_wizard, "_verify_outlook", lambda: True)
     monkeypatch.setattr(setup_wizard, "_verify_cpa", lambda: True)
     for key in (
         "CLOUDMAIL_BASE_URL",
@@ -86,3 +87,61 @@ def test_check_and_setup_non_interactive_reports_missing_required_fields(tmp_pat
     assert "[配置] 缺少必填项: PLAYWRIGHT_PROXY_BYPASS" not in caplog.text
     assert "[配置] 缺少必填项: API_KEY" in caplog.text
     assert "[配置] 请通过 Web 面板或编辑 .env 文件填入配置" in caplog.text
+
+
+def test_check_and_setup_can_skip_cloudmail_verification(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "CLOUDMAIL_BASE_URL=http://mail.example.com",
+                "CLOUDMAIL_EMAIL=admin@example.com",
+                "CLOUDMAIL_PASSWORD=secret",
+                "CLOUDMAIL_DOMAIN=@example.com",
+                "CPA_URL=http://127.0.0.1:8317",
+                "CPA_KEY=key-1",
+                "API_KEY=generated-token",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(setup_wizard, "ENV_FILE", env_file)
+    monkeypatch.setattr(setup_wizard, "ENV_EXAMPLE", tmp_path / ".env.example")
+    monkeypatch.setattr(setup_wizard, "_is_interactive", lambda: False)
+
+    calls = []
+
+    def fail_cloudmail():
+        calls.append("cloudmail")
+        raise AssertionError("CloudMail 校验应被跳过")
+
+    monkeypatch.setattr(setup_wizard, "_verify_cloudmail", fail_cloudmail)
+    monkeypatch.setattr(setup_wizard, "_verify_outlook", lambda: calls.append("outlook") or True)
+    monkeypatch.setattr(setup_wizard, "_verify_cpa", lambda: calls.append("cpa") or True)
+    monkeypatch.setattr(setup_wizard, "_verify_hero_sms", lambda: calls.append("hero") or True)
+    for key in (
+        "CLOUDMAIL_BASE_URL",
+        "CLOUDMAIL_EMAIL",
+        "CLOUDMAIL_PASSWORD",
+        "CLOUDMAIL_DOMAIN",
+        "CPA_URL",
+        "CPA_KEY",
+        "API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    assert setup_wizard.check_and_setup(interactive=False, verify_cloudmail=False) is True
+    assert calls == ["outlook", "cpa", "hero"]
+
+
+def test_verify_outlook_skips_when_global_credentials_are_missing(monkeypatch, caplog):
+    monkeypatch.setenv("MAIL_PROVIDER", "outlook")
+    monkeypatch.delenv("OUTLOOK_CLIENT_ID", raising=False)
+    monkeypatch.delenv("OUTLOOK_REFRESH_TOKEN", raising=False)
+    monkeypatch.setenv("OUTLOOK_TENANT_ID", "common")
+
+    with caplog.at_level(logging.INFO):
+        assert setup_wizard._verify_outlook() is True
+
+    assert "跳过全局 Outlook 校验" in caplog.text

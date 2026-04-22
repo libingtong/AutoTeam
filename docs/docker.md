@@ -3,7 +3,7 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/cnitlrt/AutoTeam.git
+git clone https://github.com/libingtong/AutoTeam.git
 cd AutoTeam
 
 mkdir -p data

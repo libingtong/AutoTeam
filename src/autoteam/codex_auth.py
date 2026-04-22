@@ -20,7 +20,7 @@ from autoteam.admin_state import (
     get_chatgpt_workspace_name,
 )
 from autoteam.auth_storage import AUTH_DIR, ensure_auth_dir, ensure_auth_file_permissions
-from autoteam.config import get_playwright_launch_options
+from autoteam.config import HERO_SMS_API_KEY, get_playwright_launch_options
 from autoteam.textio import write_text
 
 logger = logging.getLogger(__name__)
@@ -60,6 +60,85 @@ def _parse_jwt_payload(token):
 def _screenshot(page, name):
     SCREENSHOT_DIR.mkdir(exist_ok=True)
     page.screenshot(path=str(SCREENSHOT_DIR / name), full_page=True)
+
+
+def _safe_page_text(page, limit=4000):
+    try:
+        content = page.content()
+    except Exception:
+        return ""
+
+    text = re.sub(r"(?is)<(script|style)\b.*?>.*?</\1>", " ", content)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _collect_visible_labels(page, selector, timeout=250, limit=20):
+    labels = []
+    frames = [page.main_frame]
+    frames.extend(frame for frame in page.frames if frame != page.main_frame)
+    for frame in frames:
+        try:
+            locators = frame.locator(selector).all()
+        except Exception:
+            continue
+        for locator in locators[:limit]:
+            try:
+                if not locator.is_visible(timeout=timeout):
+                    continue
+                text = (locator.inner_text(timeout=timeout) or "").strip()
+                if not text:
+                    text = (locator.get_attribute("placeholder") or "").strip()
+                if not text:
+                    text = (locator.get_attribute("aria-label") or "").strip()
+                if not text:
+                    text = (locator.get_attribute("name") or "").strip()
+                if text:
+                    labels.append(text[:200])
+            except Exception:
+                continue
+    deduped = []
+    seen = set()
+    for label in labels:
+        if label in seen:
+            continue
+        seen.add(label)
+        deduped.append(label)
+    return deduped[:limit]
+
+
+def _capture_verification_debug(page, *, context_label, email="", mail_client=None):
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    slug = re.sub(r"[^a-z0-9]+", "-", context_label.lower()).strip("-") or "verification"
+    stem = f"codex-{slug}-{timestamp}"
+    screenshot_name = f"{stem}.png"
+    dump_name = f"{stem}.json"
+
+    _screenshot(page, screenshot_name)
+
+    payload = {
+        "context": context_label,
+        "email": email,
+        "url": getattr(page, "url", ""),
+        "mail_client_type": type(mail_client).__name__ if mail_client else "",
+        "otp_selectors": list(_OTP_INPUT_SELECTORS),
+        "visible_inputs": _collect_visible_labels(page, "input, textarea"),
+        "visible_buttons": _collect_visible_labels(page, "button, [role='button']"),
+        "frame_urls": [getattr(frame, "url", "") for frame in page.frames],
+        "page_text_excerpt": _safe_page_text(page),
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "screenshot": str(SCREENSHOT_DIR / screenshot_name),
+    }
+    write_text(SCREENSHOT_DIR / dump_name, json.dumps(payload, indent=2, ensure_ascii=False))
+    logger.info(
+        "[Codex][debug] 已记录验证码页 | context=%s screenshot=%s dump=%s url=%s",
+        context_label,
+        screenshot_name,
+        dump_name,
+        payload["url"],
+    )
+    return payload
 
 
 def _build_auth_url(code_challenge, state):
@@ -193,6 +272,15 @@ _OTP_INPUT_SELECTORS = (
     'input[name="code"], input[inputmode="numeric"], input[autocomplete="one-time-code"], '
     'input[placeholder*="验证码"], input[placeholder*="code" i]'
 )
+_PHONE_INPUT_SELECTORS = (
+    'input[type="tel"], input[autocomplete="tel"], input[name*="phone" i], '
+    'input[placeholder*="电话" i], input[placeholder*="phone" i]'
+)
+_SMS_RESEND_SELECTORS = (
+    'button:has-text("重新发送短信"), button:has-text("重新发送"), button:has-text("Resend SMS"), '
+    'button:has-text("Resend"), a:has-text("重新发送短信"), a:has-text("重新发送"), '
+    'a:has-text("Resend SMS"), a:has-text("Resend"), text=重新发送短信, text=Resend SMS'
+)
 _OTP_INVALID_HINTS = (
     "invalid code",
     "incorrect code",
@@ -203,6 +291,21 @@ _OTP_INVALID_HINTS = (
     "验证码错误",
     "验证码已过期",
 )
+_PHONE_PAGE_HINTS = ("电话号码是必填项", "phone number is required", "add phone number")
+_PHONE_CODE_HINTS = (
+    "查看你的手机",
+    "重新发送短信",
+    "check your phone",
+    "resend sms",
+    "whatsapp",
+    "向该号码发送",
+)
+_COUNTRY_OPTION_LABELS = {
+    52: ["泰国 (+66)", "Thailand (+66)", "泰国", "Thailand"],
+}
+_COUNTRY_PHONE_CODES = {
+    52: "66",
+}
 
 
 def _is_otp_input_visible(page, timeout=500):
@@ -247,6 +350,690 @@ def _wait_for_otp_submit_result(page, timeout=12):
     return "pending", None
 
 
+def _is_phone_input_visible(page, timeout=500):
+    return _find_phone_input(page, timeout=timeout) is not None
+
+
+def _phone_input_candidate_score(attrs: dict) -> int:
+    score = 0
+    input_type = str(attrs.get("type") or "").lower()
+    input_name = str(attrs.get("name") or "").lower()
+    autocomplete = str(attrs.get("autocomplete") or "").lower()
+    placeholder = str(attrs.get("placeholder") or "").lower()
+    aria_label = str(attrs.get("aria-label") or "").lower()
+
+    if input_type == "tel":
+        score += 100
+    if autocomplete == "tel":
+        score += 80
+    if "__reservedforphonenumberinput_tel" in input_name:
+        score += 80
+    if "phone" in input_name or "号码" in input_name:
+        score += 40
+    if "电话号码" in placeholder or "phone" in placeholder:
+        score += 40
+    if "国家号码" in aria_label or "phone" in aria_label:
+        score += 40
+    if input_type == "text":
+        score += 5
+    return score
+
+
+def _find_phone_input(page, timeout=800):
+    selectors = (
+        [
+            'input[name="__reservedForPhoneNumberInput_tel"]',
+            'input[autocomplete="tel"]',
+            'input[type="tel"]',
+        ]
+        + list(_PHONE_INPUT_SELECTORS)
+        + [
+            'input:not([type="hidden"]):not([type="submit"]):not([type="password"]):not([type="email"])',
+        ]
+    )
+
+    frames = [page.main_frame]
+    frames.extend(frame for frame in page.frames if frame != page.main_frame)
+    deadline = time.time() + timeout / 1000
+    best_locator = None
+    best_score = -1
+
+    while time.time() < deadline:
+        for frame in frames:
+            for selector in selectors:
+                try:
+                    locators = frame.locator(selector).all()
+                except Exception:
+                    continue
+                for locator in locators[:10]:
+                    try:
+                        if not locator.is_visible(timeout=200):
+                            continue
+                        try:
+                            meta = locator.evaluate(
+                                """el => ({
+                                    tag: (el.tagName || '').toLowerCase(),
+                                    contentEditable: !!el.isContentEditable,
+                                    disabled: !!el.disabled,
+                                    readOnly: !!el.readOnly
+                                })"""
+                            )
+                        except Exception:
+                            meta = None
+                        if not meta:
+                            continue
+                        tag = str(meta.get("tag") or "").lower()
+                        if tag not in {"input", "textarea", "select"} and not meta.get("contentEditable"):
+                            continue
+                        if meta.get("disabled") or meta.get("readOnly"):
+                            continue
+                        attrs = {
+                            "type": (locator.get_attribute("type") or "").strip().lower(),
+                            "name": (locator.get_attribute("name") or "").strip().lower(),
+                            "autocomplete": (locator.get_attribute("autocomplete") or "").strip().lower(),
+                            "placeholder": (locator.get_attribute("placeholder") or "").strip().lower(),
+                            "aria-label": (locator.get_attribute("aria-label") or "").strip().lower(),
+                        }
+                        if (
+                            attrs["type"] in {"hidden", "submit", "password", "email"}
+                            or attrs["name"] == "code"
+                            or attrs["autocomplete"] == "one-time-code"
+                            or "验证码" in attrs["placeholder"]
+                            or "code" in attrs["placeholder"]
+                        ):
+                            continue
+                        score = _phone_input_candidate_score(attrs)
+                        if score > best_score:
+                            best_score = score
+                            best_locator = locator
+                    except Exception:
+                        continue
+        if best_locator is not None and best_score >= 40:
+            return best_locator
+        time.sleep(0.1)
+    return best_locator
+
+
+def _page_body_text(page, timeout=1500):
+    try:
+        return page.locator("body").inner_text(timeout=timeout)
+    except Exception:
+        return ""
+
+
+def _is_phone_verification_entry_page(page):
+    text = _page_body_text(page).lower()
+    url = (getattr(page, "url", "") or "").lower()
+    return _is_phone_input_visible(page, timeout=500) and (
+        "phone-verification" in url or any(hint in text for hint in _PHONE_PAGE_HINTS)
+    )
+
+
+def _is_phone_verification_code_page(page):
+    text = _page_body_text(page).lower()
+    url = (getattr(page, "url", "") or "").lower()
+    if "email-verification" in url:
+        return False
+    return _is_otp_input_visible(page, timeout=500) and (
+        "add-phone" in url or "phone-verification" in url or any(hint in text for hint in _PHONE_CODE_HINTS)
+    )
+
+
+def _normalize_phone_input(number: str, country: int | None = None) -> str:
+    digits = re.sub(r"\D", "", str(number or ""))
+    if not digits:
+        return ""
+
+    phone_code = _COUNTRY_PHONE_CODES.get(int(country or 0))
+    if phone_code and digits.startswith(phone_code):
+        digits = digits[len(phone_code) :]
+        if digits.startswith("0"):
+            digits = digits[1:]
+        return digits
+
+    if digits.startswith("0"):
+        digits = digits[1:]
+    return digits
+
+
+class _SmsVerificationSession:
+    def __init__(self, client, activation, *, max_uses=3):
+        self.client = client
+        self.activation_id = activation.activation_id
+        self.initial_activation_id = activation.activation_id
+        self.phone_number = activation.phone_number
+        self.service = activation.service
+        self.country = activation.country
+        self.max_uses = max_uses
+        self.completed_uses = 0
+        self.round_index = 1
+        self.pending_sms = None
+        self.seen_sms_ids: set[str] = set()
+
+    @staticmethod
+    def _sort_messages(messages: list[dict]) -> list[dict]:
+        return sorted(messages, key=lambda item: (str(item.get("date") or ""), str(item.get("id") or "")))
+
+    def wait_for_next_sms(self, timeout_seconds=None, poll_interval=None):
+        if self.pending_sms:
+            return self.pending_sms
+
+        deadline = time.time() + int(timeout_seconds or self.client.poll_timeout)
+        poll_interval = int(poll_interval or self.client.poll_interval)
+        while time.time() < deadline:
+            messages = self.client.get_all_sms(self.activation_id)
+            candidates = []
+            for message in messages:
+                sms_id = str(message.get("id") or "")
+                if not sms_id or sms_id in self.seen_sms_ids:
+                    continue
+                if not message.get("code"):
+                    continue
+                candidates.append(message)
+            if candidates:
+                self.pending_sms = self._sort_messages(candidates)[-1]
+                return self.pending_sms
+            time.sleep(poll_interval)
+        return None
+
+    def discard_pending(self):
+        if not self.pending_sms:
+            return
+        sms_id = str(self.pending_sms.get("id") or "")
+        if sms_id:
+            self.seen_sms_ids.add(sms_id)
+        self.pending_sms = None
+
+    def confirm_success(self):
+        if not self.pending_sms:
+            return
+        self.client.finish_activation(self.activation_id)
+        sms_id = str(self.pending_sms.get("id") or "")
+        if sms_id:
+            self.seen_sms_ids.add(sms_id)
+        self.completed_uses += 1
+        self.pending_sms = None
+
+    def can_reuse(self) -> bool:
+        return self.completed_uses < self.max_uses
+
+    def reactivate(self):
+        if not self.can_reuse():
+            raise RuntimeError("短信号码已达到最大复用次数")
+
+        previous_activation_id = self.activation_id
+        reactivated = self.client.reactivate(previous_activation_id)
+        self.activation_id = reactivated.get("activation_id") or previous_activation_id
+        self.phone_number = reactivated.get("phone_number") or self.phone_number
+        self.round_index = self.completed_uses + 1
+        self.pending_sms = None
+        if self.activation_id != previous_activation_id:
+            self.seen_sms_ids = set()
+        for message in self.client.get_all_sms(self.activation_id):
+            sms_id = str(message.get("id") or "")
+            if sms_id:
+                self.seen_sms_ids.add(sms_id)
+
+    def cancel(self):
+        self.client.cancel_activation(self.activation_id)
+        self.pending_sms = None
+
+
+class _PhoneVerificationAutomation:
+    def __init__(self, *, email: str):
+        self.email = email
+        self._client = None
+        self._session = None
+
+    def is_enabled(self) -> bool:
+        return bool((HERO_SMS_API_KEY or "").strip())
+
+    def has_session(self) -> bool:
+        return self._session is not None
+
+    def _ensure_client(self):
+        if self._client is None:
+            from autoteam.hero_sms import HeroSmsClient
+
+            self._client = HeroSmsClient()
+        return self._client
+
+    def _ensure_session(self):
+        if self._session is None:
+            client = self._ensure_client()
+            activation = client.get_number()
+            self._session = _SmsVerificationSession(client, activation)
+            logger.info(
+                "[Codex][sms] 已申请号码 | email=%s activation_id=%s phone=%s country=%s service=%s",
+                self.email,
+                activation.activation_id,
+                activation.phone_number,
+                activation.country,
+                activation.service,
+            )
+        return self._session
+
+    def _selected_country_text(self, page):
+        trigger_selectors = [
+            '[role="combobox"]',
+            'button[aria-haspopup="listbox"]',
+            'button:has-text("(+")',
+            "text=阿尔巴尼亚 (+355)",
+            "text=美国 (+1)",
+            "text=泰国 (+66)",
+            "text=Albania (+355)",
+            "text=United States (+1)",
+            "text=Thailand (+66)",
+        ]
+        for selector in trigger_selectors:
+            try:
+                trigger = page.locator(selector).first
+                if trigger.is_visible(timeout=300):
+                    text = (trigger.inner_text(timeout=300) or "").strip()
+                    if text:
+                        return text
+            except Exception:
+                continue
+        return ""
+
+    def _read_phone_input_value(self, locator):
+        try:
+            return locator.input_value(timeout=500)
+        except Exception:
+            try:
+                return locator.get_attribute("value") or ""
+            except Exception:
+                return ""
+
+    def _set_phone_input_value(self, locator, value: str):
+        try:
+            locator.click()
+        except Exception:
+            pass
+
+        try:
+            locator.evaluate(
+                """(el, nextValue) => {
+                    const prototype = Object.getPrototypeOf(el);
+                    const descriptor = Object.getOwnPropertyDescriptor(prototype, 'value')
+                        || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+                        || Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                    if (descriptor && descriptor.set) {
+                        descriptor.set.call(el, nextValue);
+                    } else {
+                        el.value = nextValue;
+                    }
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    el.dispatchEvent(new Event('blur', { bubbles: true }));
+                }""",
+                value,
+            )
+            return True
+        except Exception:
+            try:
+                locator.fill(value)
+                return True
+            except Exception:
+                return False
+
+    def _log_phone_input_candidates(self, page):
+        try:
+            payload = page.evaluate(
+                """() => {
+                    const visible = (el) => {
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+                    };
+                    const attrs = (el) => ({
+                        tag: (el.tagName || '').toLowerCase(),
+                        type: el.getAttribute('type') || '',
+                        name: el.getAttribute('name') || '',
+                        autocomplete: el.getAttribute('autocomplete') || '',
+                        placeholder: el.getAttribute('placeholder') || '',
+                        ariaLabel: el.getAttribute('aria-label') || '',
+                        value: ('value' in el ? el.value : '') || '',
+                        className: el.getAttribute('class') || '',
+                    });
+                    return Array.from(document.querySelectorAll('input, textarea, select'))
+                        .filter(visible)
+                        .slice(0, 10)
+                        .map(attrs);
+                }"""
+            )
+        except Exception as exc:
+            logger.warning("[Codex][sms] 手机号输入框候选日志采集失败: %s", exc)
+            return
+        logger.info("[Codex][sms] 手机号输入框候选 | payload=%s", json.dumps(payload, ensure_ascii=False))
+
+    def _select_country_via_native_select(self, page, country: int):
+        phone_code = _COUNTRY_PHONE_CODES.get(country)
+        option_labels = _COUNTRY_OPTION_LABELS.get(country, [])
+        try:
+            matched = page.evaluate(
+                """({labels, phoneCode}) => {
+                    const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const labelSet = labels.map(normalize);
+                    const codeNeedle = phoneCode ? `+${phoneCode}` : '';
+                    for (const select of document.querySelectorAll('select')) {
+                        const style = window.getComputedStyle(select);
+                        const rect = select.getBoundingClientRect();
+                        if (style.visibility === 'hidden' || style.display === 'none' || rect.width <= 0 || rect.height <= 0) {
+                            continue;
+                        }
+                        const options = Array.from(select.options || []);
+                        const idx = options.findIndex((option) => {
+                            const text = normalize(option.textContent || option.label || '');
+                            return labelSet.some((label) => text.includes(label)) || (codeNeedle && text.includes(codeNeedle));
+                        });
+                        if (idx >= 0) {
+                            select.selectedIndex = idx;
+                            select.dispatchEvent(new Event('input', { bubbles: true }));
+                            select.dispatchEvent(new Event('change', { bubbles: true }));
+                            return options[idx].textContent || options[idx].label || '';
+                        }
+                    }
+                    return '';
+                }""",
+                {"labels": option_labels, "phoneCode": phone_code or ""},
+            )
+        except Exception:
+            matched = ""
+        if matched:
+            time.sleep(0.5)
+            logger.info("[Codex][sms] 已通过原生 select 选择国家: %s", matched)
+            return True
+        return False
+
+    def _log_phone_page_structure(self, page, *, stage: str):
+        try:
+            payload = page.evaluate(
+                """(stage) => {
+                    const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+                    const visible = (el) => {
+                        const style = window.getComputedStyle(el);
+                        const rect = el.getBoundingClientRect();
+                        return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+                    };
+                    const attrs = (el, names) => {
+                        const out = {};
+                        for (const name of names) {
+                            const value = el.getAttribute(name);
+                            if (value != null && value !== '') out[name] = value;
+                        }
+                        return out;
+                    };
+                    const summarize = (el) => ({
+                        tag: (el.tagName || '').toLowerCase(),
+                        role: el.getAttribute('role') || '',
+                        text: normalize(el.textContent).slice(0, 80),
+                        attrs: attrs(el, [
+                            'aria-expanded',
+                            'aria-haspopup',
+                            'aria-selected',
+                            'aria-label',
+                            'name',
+                            'type',
+                            'placeholder',
+                            'autocomplete',
+                            'data-state',
+                            'data-headlessui-state',
+                            'class'
+                        ])
+                    });
+                    const countryLike = [];
+                    const interactive = [];
+                    for (const el of document.querySelectorAll('button, [role="button"], [role="option"], [role="listbox"], input, textarea, select, a, li, div, span')) {
+                        if (!visible(el)) continue;
+                        const text = normalize(el.textContent);
+                        const tag = (el.tagName || '').toLowerCase();
+                        const role = el.getAttribute('role') || '';
+                        if ((tag === 'button' || role || tag === 'input' || tag === 'select') && interactive.length < 25) {
+                            interactive.push(summarize(el));
+                        }
+                        if (!text || text.length > 80) continue;
+                        if ((text.includes('(+') || text.includes('泰国') || text.includes('Thailand') || text.includes('阿尔巴尼亚') || text.includes('Albania')) && countryLike.length < 40) {
+                            countryLike.push(summarize(el));
+                        }
+                    }
+                    const active = document.activeElement ? summarize(document.activeElement) : null;
+                    return {
+                        stage,
+                        url: location.href,
+                        title: document.title,
+                        activeElement: active,
+                        interactive,
+                        countryLike,
+                    };
+                }""",
+                stage,
+            )
+        except Exception as exc:
+            logger.warning("[Codex][sms] 国家页结构日志采集失败 | stage=%s error=%s", stage, exc)
+            return
+
+        logger.info("[Codex][sms] 国家页结构 | stage=%s payload=%s", stage, json.dumps(payload, ensure_ascii=False))
+
+    def _select_country(self, page, country: int):
+        phone_code = _COUNTRY_PHONE_CODES.get(country)
+        option_labels = _COUNTRY_OPTION_LABELS.get(country, [])
+        self._log_phone_page_structure(page, stage="country-before-open")
+        current_text = self._selected_country_text(page)
+        if phone_code and f"+{phone_code}" in current_text:
+            return True
+        if self._select_country_via_native_select(page, country):
+            current_text = self._selected_country_text(page)
+            if phone_code and f"+{phone_code}" in current_text:
+                return True
+
+        trigger_selectors = [
+            '[role="combobox"]',
+            'button[aria-haspopup="listbox"]',
+            'button:has-text("(+1)")',
+            'button:has-text("(+66)")',
+            "text=美国 (+1)",
+            "text=泰国 (+66)",
+            "text=United States (+1)",
+            "text=Thailand (+66)",
+        ]
+        for selector in trigger_selectors:
+            try:
+                trigger = page.locator(selector).first
+                if trigger.is_visible(timeout=600):
+                    trigger.click()
+                    time.sleep(0.5)
+                    self._log_phone_page_structure(page, stage=f"country-after-open:{selector}")
+                    break
+            except Exception:
+                continue
+
+        for label in option_labels:
+            try:
+                locator = page.locator(f"text={label}").last
+                if locator.is_visible(timeout=1200):
+                    locator.click()
+                    time.sleep(0.5)
+                    logger.info("[Codex][sms] 已选择国家: %s", label)
+                    return True
+            except Exception:
+                continue
+
+        for label in option_labels:
+            try:
+                clicked = page.evaluate(
+                    """(needle) => {
+                        const normalize = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+                        const visible = (el) => {
+                            const style = window.getComputedStyle(el);
+                            const rect = el.getBoundingClientRect();
+                            return style.visibility !== 'hidden' && style.display !== 'none' && rect.width > 0 && rect.height > 0;
+                        };
+                        const clickable = (el) => {
+                            let node = el;
+                            while (node && node !== document.body) {
+                                const tag = (node.tagName || '').toLowerCase();
+                                if (['button', 'a', 'li', 'option'].includes(tag)) return node;
+                                const role = (node.getAttribute && node.getAttribute('role')) || '';
+                                if (['option', 'button', 'menuitem', 'radio'].includes(role)) return node;
+                                node = node.parentElement;
+                            }
+                            return el;
+                        };
+                        const target = normalize(needle);
+                        for (const el of document.querySelectorAll('*')) {
+                            if (!visible(el)) continue;
+                            const text = normalize(el.textContent);
+                            if (!text || text.length > 40) continue;
+                            if (text === target || text.includes(target)) {
+                                clickable(el).click();
+                                return text;
+                            }
+                        }
+                        return '';
+                    }""",
+                    label,
+                )
+                if clicked:
+                    time.sleep(0.5)
+                    current_text = self._selected_country_text(page)
+                    if phone_code and f"+{phone_code}" in current_text:
+                        logger.info("[Codex][sms] 已选择国家(JS): %s -> %s", label, current_text)
+                        return True
+            except Exception:
+                continue
+
+        current_text = self._selected_country_text(page)
+        if phone_code and f"+{phone_code}" in current_text:
+            return True
+        self._log_phone_page_structure(page, stage="country-select-failed")
+        return False
+
+    def _click_resend_sms(self, page):
+        for selector in _SMS_RESEND_SELECTORS:
+            try:
+                button = page.locator(selector).first
+                if button.is_visible(timeout=1200):
+                    button.click()
+                    time.sleep(1)
+                    logger.info("[Codex][sms] 已点击重新发送短信")
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def handle_phone_page(self, page, *, context_label: str):
+        if not self.is_enabled():
+            logger.warning("[Codex][sms] HERO_SMS_API_KEY 未配置，无法自动填写手机号")
+            return False
+
+        session = self._ensure_session()
+        _capture_verification_debug(
+            page, context_label=f"{context_label}-before-submit", email=self.email, mail_client=None
+        )
+        self._log_phone_input_candidates(page)
+
+        current_country = self._selected_country_text(page)
+        expected_code = _COUNTRY_PHONE_CODES.get(session.country)
+        if not self._select_country(page, session.country):
+            logger.warning("[Codex][sms] 未能自动选择国家 country=%s", session.country)
+            current_country = self._selected_country_text(page)
+            if expected_code and f"+{expected_code}" not in current_country:
+                logger.warning(
+                    "[Codex][sms] 国家仍未切到目标值 | current=%s expected=+%s", current_country, expected_code
+                )
+                return False
+
+        phone_input = _find_phone_input(page, timeout=1500)
+        if not phone_input:
+            logger.warning("[Codex][sms] 未找到手机号输入框")
+            return False
+        normalized_phone = _normalize_phone_input(session.phone_number, session.country)
+        if not normalized_phone:
+            logger.warning("[Codex][sms] 短信平台返回号码为空，无法继续")
+            return False
+
+        before_value = self._read_phone_input_value(phone_input)
+        if not self._set_phone_input_value(phone_input, normalized_phone):
+            logger.warning("[Codex][sms] 手机号输入框写值失败")
+            return False
+        time.sleep(0.5)
+        after_value = self._read_phone_input_value(phone_input)
+        logger.info(
+            "[Codex][sms] 手机号输入框值 | before=%s after=%s local=%s raw=%s",
+            before_value,
+            after_value,
+            normalized_phone,
+            session.phone_number,
+        )
+        if not after_value:
+            logger.warning("[Codex][sms] 手机号输入框写值后仍为空，停止提交")
+            return False
+        _click_primary_auth_button(page, phone_input, ["Continue", "继续"])
+        logger.info(
+            "[Codex][sms] 已提交手机号 | activation_id=%s phone=%s normalized=%s",
+            session.activation_id,
+            session.phone_number,
+            normalized_phone,
+        )
+        time.sleep(3)
+        return True
+
+    def handle_code_page(self, page, *, context_label: str):
+        if not self.is_enabled() or not self._session:
+            logger.warning("[Codex][sms] 没有可用短信会话，无法自动填写短信验证码")
+            return False
+
+        _capture_verification_debug(
+            page, context_label=f"{context_label}-before-fill", email=self.email, mail_client=None
+        )
+
+        retries_remaining = max(0, self._session.max_uses - self._session.completed_uses)
+        while retries_remaining > 0:
+            sms = self._session.wait_for_next_sms()
+            if not sms:
+                logger.warning("[Codex][sms] 等待短信超时 | activation_id=%s", self._session.activation_id)
+                return False
+
+            code = str(sms.get("code") or "").strip()
+            if not code:
+                self._session.discard_pending()
+                return False
+
+            otp_input = page.locator(_OTP_INPUT_SELECTORS).first
+            otp_input.fill(code)
+            time.sleep(0.5)
+            _click_primary_auth_button(page, otp_input, ["Continue", "继续", "Verify"])
+            logger.info(
+                "[Codex][sms] 已输入短信验证码 | activation_id=%s round=%s code=%s",
+                self._session.activation_id,
+                self._session.round_index,
+                code,
+            )
+
+            submit_status, submit_detail = _wait_for_otp_submit_result(page, timeout=12)
+            if submit_status == "accepted":
+                self._session.confirm_success()
+                return True
+
+            logger.warning(
+                "[Codex][sms] 短信验证码提交未通过 | activation_id=%s round=%s status=%s detail=%s",
+                self._session.activation_id,
+                self._session.round_index,
+                submit_status,
+                submit_detail,
+            )
+            self._session.discard_pending()
+            retries_remaining -= 1
+            if retries_remaining <= 0 or not self._session.can_reuse():
+                break
+            if not self._click_resend_sms(page):
+                break
+            self._session.reactivate()
+
+        return False
+
+
 def login_codex_via_browser(email, password, mail_client=None):
     """
     通过 Playwright 自动完成 Codex OAuth 登录。
@@ -264,6 +1051,8 @@ def login_codex_via_browser(email, password, mail_client=None):
     logger.info("[Codex] 开始 OAuth 登录: %s", email)
 
     auth_code = None
+    verification_debug_captured: set[str] = set()
+    phone_automation = _PhoneVerificationAutomation(email=email)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**get_playwright_launch_options())
@@ -363,28 +1152,39 @@ def login_codex_via_browser(email, password, mail_client=None):
         try:
             ci = _page.locator('input[name="code"]').first
             if ci.is_visible(timeout=5000) and mail_client:
-                logger.info("[Codex] ChatGPT 登录需要验证码，等待 emailId > %d 的新邮件...", _email_id_before_login)
-                otp = None
-                otp_email_id = 0
-                t0 = time.time()
-                while time.time() - t0 < 120:
-                    for em in mail_client.search_emails_by_recipient(email, size=5):
-                        email_id = em.get("emailId", 0)
-                        if email_id <= _email_id_before_login or email_id in _used_email_ids:
-                            continue
-                        otp = mail_client.extract_verification_code(em)
+                if _is_phone_verification_code_page(_page):
+                    logger.info("[Codex][sms] ChatGPT 登录阶段已进入手机短信验证码页，跳过邮箱验证码读取")
+                else:
+                    if "chatgpt-login-code-page" not in verification_debug_captured:
+                        _capture_verification_debug(
+                            _page,
+                            context_label="chatgpt-login-code-page",
+                            email=email,
+                            mail_client=mail_client,
+                        )
+                        verification_debug_captured.add("chatgpt-login-code-page")
+                    logger.info("[Codex] ChatGPT 登录需要验证码，等待 emailId > %d 的新邮件...", _email_id_before_login)
+                    otp = None
+                    otp_email_id = 0
+                    t0 = time.time()
+                    while time.time() - t0 < 120:
+                        for em in mail_client.search_emails_by_recipient(email, size=5):
+                            email_id = em.get("emailId", 0)
+                            if email_id <= _email_id_before_login or email_id in _used_email_ids:
+                                continue
+                            otp = mail_client.extract_verification_code(em)
+                            if otp:
+                                otp_email_id = email_id
+                                break
                         if otp:
-                            otp_email_id = email_id
                             break
+                        time.sleep(3)
                     if otp:
-                        break
-                    time.sleep(3)
-                if otp:
-                    _used_email_ids.add(otp_email_id)
-                    ci.fill(otp)
-                    time.sleep(0.5)
-                    _page.locator('button[type="submit"]').first.click()
-                    time.sleep(5)
+                        _used_email_ids.add(otp_email_id)
+                        ci.fill(otp)
+                        time.sleep(0.5)
+                        _page.locator('button[type="submit"]').first.click()
+                        time.sleep(5)
         except Exception:
             pass
 
@@ -599,6 +1399,21 @@ def login_codex_via_browser(email, password, mail_client=None):
 
             _screenshot(page, f"codex_04_step{step + 1}_before.png")
 
+            if _is_phone_verification_entry_page(page):
+                phone_context = f"codex-phone-page-step-{step + 1}"
+                if phone_context not in verification_debug_captured:
+                    _capture_verification_debug(
+                        page,
+                        context_label=phone_context,
+                        email=email,
+                        mail_client=mail_client,
+                    )
+                    verification_debug_captured.add(phone_context)
+                if phone_automation.handle_phone_page(page, context_label=phone_context):
+                    continue
+                logger.warning("[Codex][sms] 手机号页自动填写失败，停止后续自动化")
+                break
+
             # 在任何页面中，如果有 workspace/组织选择，先选 Team
             try:
                 page_text = page.inner_text("body")[:1000]
@@ -737,7 +1552,30 @@ def login_codex_via_browser(email, password, mail_client=None):
             # 处理邮箱验证码页面（可能在 consent 流程中出现）
             try:
                 otp_input = page.locator(_OTP_INPUT_SELECTORS).first
+                if otp_input.is_visible(timeout=2000) and _is_phone_verification_code_page(page):
+                    phone_code_context = f"codex-phone-code-page-step-{step + 1}"
+                    if phone_code_context not in verification_debug_captured:
+                        _capture_verification_debug(
+                            page,
+                            context_label=phone_code_context,
+                            email=email,
+                            mail_client=None,
+                        )
+                        verification_debug_captured.add(phone_code_context)
+                    if phone_automation.handle_code_page(page, context_label=phone_code_context):
+                        continue
+                    logger.warning("[Codex][sms] 手机短信验证码自动填写失败，停止后续自动化")
+                    break
                 if otp_input.is_visible(timeout=2000) and mail_client:
+                    email_code_context = f"codex-auth-code-page-step-{step + 1}"
+                    if email_code_context not in verification_debug_captured:
+                        _capture_verification_debug(
+                            page,
+                            context_label=email_code_context,
+                            email=email,
+                            mail_client=mail_client,
+                        )
+                        verification_debug_captured.add(email_code_context)
                     logger.info(
                         "[Codex] 需要邮箱验证码 (step %d)，等待 emailId > %d 的新邮件...",
                         step + 1,
@@ -879,6 +1717,8 @@ def login_codex_via_session():
 
     logger.info("[Codex] 开始使用 session 登录主号 Codex...")
     auth_code = None
+    verification_debug_captured: set[str] = set()
+    phone_automation = _PhoneVerificationAutomation(email=get_admin_email() or "")
     chatgpt = ChatGPTTeamAPI()
 
     try:
@@ -999,6 +1839,26 @@ def login_codex_via_session():
             if auth_code:
                 break
 
+            if _is_phone_verification_entry_page(page):
+                context_label = f"codex-main-phone-page-step-{step + 1}"
+                if context_label not in verification_debug_captured:
+                    _capture_verification_debug(page, context_label=context_label, email=get_admin_email() or "")
+                    verification_debug_captured.add(context_label)
+                if phone_automation.handle_phone_page(page, context_label=context_label):
+                    continue
+                logger.warning("[Codex][sms] 主号 session 登录手机号页自动填写失败")
+                break
+
+            if _is_phone_verification_code_page(page) and phone_automation.has_session():
+                context_label = f"codex-main-phone-code-page-step-{step + 1}"
+                if context_label not in verification_debug_captured:
+                    _capture_verification_debug(page, context_label=context_label, email=get_admin_email() or "")
+                    verification_debug_captured.add(context_label)
+                if phone_automation.handle_code_page(page, context_label=context_label):
+                    continue
+                logger.warning("[Codex][sms] 主号 session 登录短信验证码自动填写失败")
+                break
+
             try:
                 workspace_name = get_chatgpt_workspace_name()
                 if "workspace" in page.url and workspace_name:
@@ -1107,6 +1967,8 @@ class SessionCodexAuthFlow:
         self.auth_code = None
         self.chatgpt = None
         self.page = None
+        self._verification_debug_captured: set[str] = set()
+        self.phone_automation = _PhoneVerificationAutomation(email=self.email)
 
     def _visible_locator(self, selectors, timeout_ms=5000):
         if not self.page:
@@ -1140,7 +2002,25 @@ class SessionCodexAuthFlow:
                 return "completed", None
 
         if self._visible_locator(self.CODE_SELECTORS, timeout_ms=800):
+            if self.page and "main-codex-code-page" not in self._verification_debug_captured:
+                _capture_verification_debug(
+                    self.page,
+                    context_label="main-codex-code-page",
+                    email=self.email,
+                    mail_client=None,
+                )
+                self._verification_debug_captured.add("main-codex-code-page")
             return "code_required", None
+        if self._visible_locator(_PHONE_INPUT_SELECTORS, timeout_ms=800):
+            if self.page and "main-codex-phone-page" not in self._verification_debug_captured:
+                _capture_verification_debug(
+                    self.page,
+                    context_label="main-codex-phone-page",
+                    email=self.email,
+                    mail_client=None,
+                )
+                self._verification_debug_captured.add("main-codex-phone-page")
+            return "phone_required", None
         if self._visible_locator(self.PASSWORD_SELECTORS, timeout_ms=800):
             return "password_required", None
         if self._visible_locator(self.EMAIL_SELECTORS, timeout_ms=800):
@@ -1300,7 +2180,15 @@ class SessionCodexAuthFlow:
             if step == "completed":
                 return {"step": "completed", "detail": detail}
             if step == "code_required":
+                if self.phone_automation.has_session() and _is_phone_verification_code_page(self.page):
+                    if self.phone_automation.handle_code_page(self.page, context_label="main-codex-phone-code-page"):
+                        continue
+                    return {"step": "code_required", "detail": "手机短信验证码自动填写失败"}
                 return {"step": "code_required", "detail": detail}
+            if step == "phone_required":
+                if self.phone_automation.handle_phone_page(self.page, context_label="main-codex-phone-page"):
+                    continue
+                return {"step": "phone_required", "detail": "手机号码自动填写失败"}
             if step == "password_required":
                 if self._switch_password_to_otp():
                     continue

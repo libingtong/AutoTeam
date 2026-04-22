@@ -55,7 +55,9 @@ defineEmits(['navigate', 'refresh', 'logout'])
 const items = [
   { key: 'dashboard', icon: '📊', label: '仪表盘', mobileLabel: '仪表盘' },
   { key: 'team', icon: '👥', label: 'Team 成员', mobileLabel: '成员' },
+  { key: 'mailboxes', icon: '✉️', label: '邮箱管理', mobileLabel: '邮箱' },
   { key: 'pool', icon: '🔁', label: '账号池操作', mobileLabel: '账号池' },
+  { key: 'gpt-accounts', icon: '🪪', label: 'GPT账号', mobileLabel: 'GPT' },
   { key: 'sync', icon: '🔄', label: '同步中心', mobileLabel: '同步' },
   { key: 'oauth', icon: '🔐', label: 'OAuth 登录', mobileLabel: 'OAuth' },
   { key: 'tasks', icon: '📜', label: '任务历史', mobileLabel: '任务' },

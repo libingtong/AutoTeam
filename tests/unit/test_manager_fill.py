@@ -27,7 +27,7 @@ def test_cmd_fill_tries_other_reusable_accounts_before_creating_new(monkeypatch)
     events = []
 
     monkeypatch.setattr(manager, "ChatGPTTeamAPI", lambda: chatgpt)
-    monkeypatch.setattr(manager, "CloudMailClient", lambda: _FakeMailClient())
+    monkeypatch.setattr(manager, "create_mail_client", lambda: _FakeMailClient())
     monkeypatch.setattr(manager, "get_team_member_count", lambda _chatgpt: next(count_values))
     monkeypatch.setattr(
         manager,
@@ -68,7 +68,7 @@ def test_cmd_fill_skips_google_accounts_during_auto_reuse(monkeypatch):
     events = []
 
     monkeypatch.setattr(manager, "ChatGPTTeamAPI", lambda: chatgpt)
-    monkeypatch.setattr(manager, "CloudMailClient", lambda: _FakeMailClient())
+    monkeypatch.setattr(manager, "create_mail_client", lambda: _FakeMailClient())
     monkeypatch.setattr(manager, "get_team_member_count", lambda _chatgpt: next(count_values))
     monkeypatch.setattr(
         manager,

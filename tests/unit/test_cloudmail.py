@@ -1,6 +1,39 @@
 from autoteam import accounts, cloudmail
 
 
+def test_generate_human_like_local_part(monkeypatch):
+    client = cloudmail.CloudMailClient()
+    choices = iter(["bob", "dylan", "_"])
+
+    monkeypatch.setattr(cloudmail.random, "choice", lambda _seq: next(choices))
+    monkeypatch.setattr(cloudmail.random, "randint", lambda _start, _end: 9988)
+
+    assert client._generate_human_like_local_part() == "bob_dylan9988"
+
+
+def test_create_temp_email_uses_human_like_name_when_prefix_missing(monkeypatch):
+    client = cloudmail.CloudMailClient()
+    calls = []
+
+    monkeypatch.setattr(client, "_generate_human_like_local_part", lambda: "paulchuong1985")
+    monkeypatch.setattr(
+        client,
+        "_post",
+        lambda path, data=None: calls.append((path, data)) or {"code": 200, "data": {"accountId": 51}},
+    )
+
+    account_id, email = client.create_temp_email()
+
+    assert account_id == 51
+    assert email == f"paulchuong1985{cloudmail.CLOUDMAIL_DOMAIN}"
+    assert calls == [
+        (
+            "/account/add",
+            {"email": f"paulchuong1985{cloudmail.CLOUDMAIL_DOMAIN}"},
+        )
+    ]
+
+
 def test_resolve_account_id_falls_back_to_account_list(monkeypatch):
     client = cloudmail.CloudMailClient()
     target_email = "tmp-user@example.com"

@@ -16,12 +16,22 @@ ENV_EXAMPLE = PROJECT_ROOT / ".env.example"
 
 # 需要交互式输入的配置项（key, 提示, 默认值, 是否可选）
 REQUIRED_CONFIGS = [
+    ("MAIL_PROVIDER", "验证码邮箱提供方（cloudmail 或 outlook）", "cloudmail", True),
+    ("ACCOUNT_CREATE_STRATEGY", "建号策略（direct 或 invite_first）", "direct", True),
     ("CLOUDMAIL_BASE_URL", "CloudMail API 地址", "", False),
     ("CLOUDMAIL_EMAIL", "CloudMail 登录邮箱", "", False),
     ("CLOUDMAIL_PASSWORD", "CloudMail 登录密码", "", False),
     ("CLOUDMAIL_DOMAIN", "CloudMail 邮箱域名（如 @example.com）", "", False),
+    ("OUTLOOK_TENANT_ID", "Outlook Tenant（默认 common）", "common", True),
+    ("OUTLOOK_CLIENT_ID", "Outlook OAuth Client ID（可选）", "", True),
+    ("OUTLOOK_CLIENT_SECRET", "Outlook OAuth Client Secret（可选）", "", True),
+    ("OUTLOOK_REFRESH_TOKEN", "Outlook OAuth Refresh Token（可选）", "", True),
     ("CPA_URL", "CPA (CLIProxyAPI) 地址", "http://127.0.0.1:8317", False),
     ("CPA_KEY", "CPA 管理密钥", "", False),
+    ("HERO_SMS_API_KEY", "HeroSMS API Key（可选，开启短信接码）", "", True),
+    ("HERO_SMS_COUNTRY", "HeroSMS 国家代码（可选，默认泰国 52）", "52", True),
+    ("HERO_SMS_SERVICE", "HeroSMS 服务代码（可选，默认 OpenAI=dr）", "dr", True),
+    ("HERO_SMS_BASE_URL", "HeroSMS API 地址（可选）", "https://hero-sms.com/stubs/handler_api.php", True),
     ("PLAYWRIGHT_PROXY_URL", "Playwright 浏览器代理 URL（可选，如 socks5://host:port）", "", True),
     ("PLAYWRIGHT_PROXY_BYPASS", "Playwright 代理绕过列表（可选，如 localhost,127.0.0.1）", "", True),
     ("API_KEY", "API 鉴权密钥（回车自动生成）", "", False),
@@ -70,7 +80,7 @@ def _is_interactive() -> bool:
         return False
 
 
-def check_and_setup(interactive: bool = True) -> bool:
+def check_and_setup(interactive: bool = True, verify_cloudmail: bool = True) -> bool:
     """
     检查必填配置是否齐全，缺失时交互式提示输入。
     返回 True 表示配置完整，False 表示用户中断或非交互模式下缺配置。
@@ -86,11 +96,17 @@ def check_and_setup(interactive: bool = True) -> bool:
 
     if not missing:
         # 配置齐全，每次启动验证连通性
-        if not _verify_cloudmail():
+        if verify_cloudmail and not _verify_cloudmail():
             logger.error("[验证] CloudMail 配置有误，请修改 .env 后重新启动")
+            sys.exit(1)
+        if not _verify_outlook():
+            logger.error("[验证] Outlook 配置有误，请修改 .env 后重新启动")
             sys.exit(1)
         if not _verify_cpa():
             logger.error("[验证] CPA 配置有误，请修改 .env 后重新启动")
+            sys.exit(1)
+        if not _verify_hero_sms():
+            logger.error("[验证] HeroSMS 配置有误，请修改 .env 后重新启动")
             sys.exit(1)
         return True
 
@@ -144,13 +160,31 @@ def check_and_setup(interactive: bool = True) -> bool:
         importlib.reload(autoteam.cloudmail)
     except Exception:
         pass
+    try:
+        import autoteam.mail_provider
+
+        importlib.reload(autoteam.mail_provider)
+    except Exception:
+        pass
+    try:
+        import autoteam.hero_sms
+
+        importlib.reload(autoteam.hero_sms)
+    except Exception:
+        pass
 
     # 验证配置连通性
-    if not _verify_cloudmail():
+    if verify_cloudmail and not _verify_cloudmail():
         logger.error("[验证] CloudMail 配置有误，请修改 .env 后重新启动")
+        sys.exit(1)
+    if not _verify_outlook():
+        logger.error("[验证] Outlook 配置有误，请修改 .env 后重新启动")
         sys.exit(1)
     if not _verify_cpa():
         logger.error("[验证] CPA 配置有误，请修改 .env 后重新启动")
+        sys.exit(1)
+    if not _verify_hero_sms():
+        logger.error("[验证] HeroSMS 配置有误，请修改 .env 后重新启动")
         sys.exit(1)
 
     return True
@@ -201,6 +235,34 @@ def _verify_cloudmail():
     return True
 
 
+def _verify_outlook():
+    """选择 Outlook 模式时验证 refresh token 与 Graph 收件箱读取。"""
+    provider = (os.environ.get("MAIL_PROVIDER", "cloudmail") or "cloudmail").strip().lower()
+    if provider != "outlook":
+        return True
+
+    client_id = (os.environ.get("OUTLOOK_CLIENT_ID", "") or "").strip()
+    refresh_token = (os.environ.get("OUTLOOK_REFRESH_TOKEN", "") or "").strip()
+    if not client_id or not refresh_token:
+        logger.info(
+            "[验证] 跳过全局 Outlook 校验：未配置 OUTLOOK_CLIENT_ID / OUTLOOK_REFRESH_TOKEN，邮箱管理页将按单邮箱凭证验证"
+        )
+        return True
+
+    logger.info("[验证] Outlook 邮箱配置...")
+
+    try:
+        from autoteam.mail_provider import verify_outlook_credentials
+
+        profile = verify_outlook_credentials()
+        logger.info("[验证] Outlook 连接成功: %s", profile.get("mail") or profile.get("display_name") or "unknown")
+        return True
+    except Exception as e:
+        logger.error("[验证] Outlook 连接失败: %s", e)
+        logger.error("[验证] 请检查 OUTLOOK_CLIENT_ID、OUTLOOK_REFRESH_TOKEN、OUTLOOK_TENANT_ID")
+        return False
+
+
 def _verify_cpa():
     """验证 CPA 配置是否正确：获取认证文件列表"""
     cpa_url = os.environ.get("CPA_URL", "")
@@ -237,4 +299,25 @@ def _verify_cpa():
         return False
     except Exception as e:
         logger.error("[验证] CPA 连接失败: %s", e)
+        return False
+
+
+def _verify_hero_sms():
+    """验证 HeroSMS 配置是否正确：检查 API Key 与余额接口。"""
+    api_key = os.environ.get("HERO_SMS_API_KEY", "").strip()
+    if not api_key:
+        return True
+
+    logger.info("[验证] HeroSMS 配置...")
+
+    try:
+        from autoteam.hero_sms import HeroSmsClient
+
+        client = HeroSmsClient()
+        balance = client.get_balance()
+        logger.info("[验证] HeroSMS 连接成功（余额 %.2f）", balance)
+        return True
+    except Exception as e:
+        logger.error("[验证] HeroSMS 连接失败: %s", e)
+        logger.error("[验证] 请检查 HERO_SMS_API_KEY / HERO_SMS_BASE_URL 是否正确")
         return False

@@ -1,6 +1,8 @@
 """账号资源清理与远端对账操作。"""
 
 import logging
+import time
+from copy import deepcopy
 from pathlib import Path
 
 from autoteam.accounts import find_account, load_accounts, save_accounts
@@ -12,11 +14,38 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 AUTH_DIR = PROJECT_ROOT / "auths"
+_TEAM_STATE_CACHE = {}
 
 
-def fetch_team_state(chatgpt_api):
-    """读取 Team 成员和邀请状态。"""
+def mark_team_state_cache_dirty(*, account_id=None):
+    """标记 Team 成员缓存为脏，下次读取时强制刷新。"""
+    cache_key = account_id or get_chatgpt_account_id()
+    if not cache_key:
+        return
+    cached = _TEAM_STATE_CACHE.get(cache_key)
+    if cached:
+        cached["dirty"] = True
+
+
+def clear_team_state_cache(*, account_id=None):
+    """清除 Team 成员缓存。"""
+    cache_key = account_id or get_chatgpt_account_id()
+    if not cache_key:
+        return
+    _TEAM_STATE_CACHE.pop(cache_key, None)
+
+
+def fetch_team_state(chatgpt_api, *, force_refresh=False):
+    """读取 Team 成员和邀请状态。默认优先复用本进程缓存。"""
     account_id = get_chatgpt_account_id()
+    if not account_id:
+        return [], []
+
+    cached = _TEAM_STATE_CACHE.get(account_id)
+    if cached and not force_refresh and not cached.get("dirty"):
+        logger.debug("[Team] 使用缓存成员状态: account_id=%s fetched_at=%s", account_id, cached.get("fetched_at"))
+        return deepcopy(cached["members"]), deepcopy(cached["invites"])
+
     members = []
     invites = []
 
@@ -34,6 +63,12 @@ def fetch_team_state(chatgpt_api):
         data = json.loads(invites_resp["body"])
         invites = data if isinstance(data, list) else data.get("invites", data.get("account_invites", []))
 
+    _TEAM_STATE_CACHE[account_id] = {
+        "members": deepcopy(members),
+        "invites": deepcopy(invites),
+        "dirty": False,
+        "fetched_at": time.time(),
+    }
     return members, invites
 
 
@@ -95,6 +130,7 @@ def delete_managed_account(
                 if result["status"] not in (200, 204):
                     raise RuntimeError(f"移除 Team 成员失败: {email}")
                 cleanup["team_member_removed"] = True
+                mark_team_state_cache_dirty(account_id=account_id)
 
             invite_matches = []
             for inv in invites:
@@ -113,6 +149,7 @@ def delete_managed_account(
                 if result["status"] not in (200, 204):
                     raise RuntimeError(f"取消 Team 邀请失败: {email}")
                 cleanup["invite_removed"] = True
+                mark_team_state_cache_dirty(account_id=account_id)
 
         auth_candidates = set()
         if acc and acc.get("auth_file"):
@@ -142,7 +179,7 @@ def delete_managed_account(
             cloudmail_account_id = acc.get("cloudmail_account_id")
             if remove_cloudmail and cloudmail_account_id:
                 try:
-                    if mail_client is None:
+                    if mail_client is None or getattr(mail_client, "provider_name", "") != "cloudmail":
                         own_mail_client = CloudMailClient()
                         own_mail_client.login()
                         mail_client = own_mail_client

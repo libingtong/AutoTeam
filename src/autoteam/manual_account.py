@@ -14,6 +14,7 @@ from autoteam.accounts import (
     add_account,
     find_account,
     load_accounts,
+    record_gpt_account,
     update_account,
 )
 from autoteam.codex_auth import (
@@ -232,6 +233,13 @@ class ManualAccountFlow:
         auth_file = save_auth_file(bundle)
         plan_type = bundle.get("plan_type") or "unknown"
         account_status = STATUS_ACTIVE if plan_type == "team" else STATUS_STANDBY
+        record_gpt_account(
+            email,
+            "",
+            source="manual_oauth",
+            auth_file=auth_file,
+            codex_login_at=time.time(),
+        )
 
         accounts = load_accounts()
         account = find_account(accounts, email)
@@ -241,6 +249,7 @@ class ManualAccountFlow:
         update_fields = {
             "status": account_status,
             "auth_file": auth_file,
+            "plan_type": plan_type,
             "quota_exhausted_at": None,
             "quota_resets_at": None,
             "last_active_at": time.time(),

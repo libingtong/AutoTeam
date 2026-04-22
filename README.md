@@ -25,7 +25,8 @@
 | | 功能 | 描述 |
 |---|---|---|
 | 📧 | **自动注册** | CloudMail 临时邮箱 + Playwright 自动注册 |
-| 🔐 | **Codex OAuth** | 自动登录 Codex，无密码时可走邮箱验证码 |
+| 🔐 | **Codex OAuth** | 自动登录 Codex，无密码时可走 CloudMail 或 Outlook 邮箱验证码 |
+| ✉️ | **邮箱管理** | 独立管理 Outlook 邮箱、OAuth Token，支持批量导入、验证、手动提码 |
 | 🔑 | **手动 OAuth 导入** | 支持 localhost 自动回调，也支持手动粘贴回调 URL |
 | 🔄 | **智能轮转** | 额度不足自动移出，旧号恢复后优先复用 |
 | ☁️ | **CPA 双向同步** | 本地 active 上传到 CPA，也可从 CPA 反向导入 |
@@ -62,12 +63,12 @@ uv run autoteam api
 uv run autoteam rotate
 ```
 
-首次启动会自动引导配置 CloudMail、CPA、API Key，并验证连通性。
+首次启动会自动引导配置 CloudMail、CPA、API Key；也支持切到 Outlook OAuth 2.0 收验证码，并验证连通性。
 
 ### Docker 部署
 
 ```bash
-git clone https://github.com/cnitlrt/AutoTeam.git && cd AutoTeam
+git clone https://github.com/libingtong/AutoTeam.git && cd AutoTeam
 mkdir -p data && cp .env.example data/.env
 # 编辑 data/.env 填入配置（或启动后在 Web 页面配置）
 docker compose up -d
@@ -101,6 +102,7 @@ docker compose up -d
 |------|------|
 | 📊 仪表盘 | 账号统计 + 状态表格 + 登录/移出/删除/同步操作 |
 | 👥 Team 成员 | 全部 Team 成员（含外部成员） |
+| ✉️ 邮箱管理 | 导入 Outlook 邮箱、验证 Token、手动提取验证码 |
 | 🔁 账号池操作 | 轮转、检查、补满、添加、清理等会直接改变账号池状态的操作 |
 | 🔄 同步中心 | 同步账号、同步 CPA、拉取 CPA 等对账/同步动作 |
 | 🔐 OAuth 登录 | 生成认证链接；优先自动接收 localhost 回调，失败时也可手动粘贴回调 URL |
@@ -143,4 +145,4 @@ docker compose up -d
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=cnitlrt/AutoTeam&type=Date)](https://star-history.com/#cnitlrt/AutoTeam&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=libingtong/AutoTeam&type=Date)](https://star-history.com/#libingtong/AutoTeam&Date)

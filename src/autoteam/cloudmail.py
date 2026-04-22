@@ -2,9 +2,9 @@
 
 import html
 import logging
+import random
 import re
 import time
-import uuid
 
 import requests
 
@@ -19,6 +19,52 @@ from autoteam.config import (
 
 logger = logging.getLogger(__name__)
 
+_HUMAN_EMAIL_FIRST_NAMES = (
+    "alex",
+    "anna",
+    "bella",
+    "bob",
+    "chris",
+    "david",
+    "emma",
+    "ethan",
+    "grace",
+    "james",
+    "jason",
+    "john",
+    "lily",
+    "lucas",
+    "mia",
+    "michael",
+    "olivia",
+    "paul",
+    "sarah",
+    "sophia",
+)
+_HUMAN_EMAIL_LAST_NAMES = (
+    "brown",
+    "chen",
+    "chuong",
+    "clark",
+    "davis",
+    "dylan",
+    "garcia",
+    "johnson",
+    "kim",
+    "lee",
+    "liu",
+    "martin",
+    "miller",
+    "nguyen",
+    "roberts",
+    "smith",
+    "taylor",
+    "walker",
+    "wang",
+    "wilson",
+)
+_HUMAN_EMAIL_SEPARATORS = ("", "_")
+
 _VERIFICATION_CODE_PATTERNS = (
     r"(?:temporary\s+(?:openai|chatgpt)\s+login\s+code(?:\s+is)?|verification\s+code(?:\s+is)?|login\s+code(?:\s+is)?|code(?:\s+is)?|验证码(?:为|是)?)\D{0,24}(\d{6})",
     r"\b(\d{6})\b",
@@ -26,6 +72,8 @@ _VERIFICATION_CODE_PATTERNS = (
 
 
 class CloudMailClient:
+    provider_name = "cloudmail"
+
     def __init__(self):
         self.base_url = CLOUDMAIL_BASE_URL
         self.token = None
@@ -64,10 +112,18 @@ class CloudMailClient:
         logger.info("[CloudMail] 登录成功")
         return self.token
 
+    @staticmethod
+    def _generate_human_like_local_part():
+        first = random.choice(_HUMAN_EMAIL_FIRST_NAMES)
+        last = random.choice(_HUMAN_EMAIL_LAST_NAMES)
+        separator = random.choice(_HUMAN_EMAIL_SEPARATORS)
+        suffix = random.randint(100, 9999)
+        return f"{first}{separator}{last}{suffix}"
+
     def create_temp_email(self, prefix=None):
         """创建临时邮箱地址，返回 (accountId, email)"""
         if prefix is None:
-            prefix = f"tmp-{uuid.uuid4().hex[:8]}"
+            prefix = self._generate_human_like_local_part()
         email = f"{prefix}{CLOUDMAIL_DOMAIN}"
 
         resp = self._post("/account/add", {"email": email})

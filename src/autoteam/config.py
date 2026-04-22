@@ -20,7 +20,13 @@ if _env_file.exists():
 
 
 def _get_int_env(name: str, default: int) -> int:
-    return int(parse_env_value(os.environ.get(name, str(default))))
+    raw = parse_env_value(os.environ.get(name, str(default)))
+    return int(raw or str(default))
+
+
+def _get_str_env(name: str, default: str = "") -> str:
+    value = parse_env_value(os.environ.get(name, default))
+    return value or default
 
 
 # CloudMail 配置
@@ -28,6 +34,14 @@ CLOUDMAIL_BASE_URL = os.environ.get("CLOUDMAIL_BASE_URL", "")
 CLOUDMAIL_EMAIL = os.environ.get("CLOUDMAIL_EMAIL", "")
 CLOUDMAIL_PASSWORD = os.environ.get("CLOUDMAIL_PASSWORD", "")
 CLOUDMAIL_DOMAIN = os.environ.get("CLOUDMAIL_DOMAIN", "")
+MAIL_PROVIDER = os.environ.get("MAIL_PROVIDER", "cloudmail").strip().lower() or "cloudmail"
+ACCOUNT_CREATE_STRATEGY = os.environ.get("ACCOUNT_CREATE_STRATEGY", "direct").strip().lower() or "direct"
+
+# Outlook 邮箱配置（用于 OAuth 2.0 + Microsoft Graph 收码）
+OUTLOOK_TENANT_ID = os.environ.get("OUTLOOK_TENANT_ID", "common").strip() or "common"
+OUTLOOK_CLIENT_ID = os.environ.get("OUTLOOK_CLIENT_ID", "").strip()
+OUTLOOK_CLIENT_SECRET = os.environ.get("OUTLOOK_CLIENT_SECRET", "").strip()
+OUTLOOK_REFRESH_TOKEN = os.environ.get("OUTLOOK_REFRESH_TOKEN", "").strip()
 
 # ChatGPT Team 配置
 CHATGPT_ACCOUNT_ID = os.environ.get("CHATGPT_ACCOUNT_ID", "")
@@ -35,6 +49,14 @@ CHATGPT_ACCOUNT_ID = os.environ.get("CHATGPT_ACCOUNT_ID", "")
 # CPA (CLIProxyAPI) 配置
 CPA_URL = os.environ.get("CPA_URL", "")
 CPA_KEY = os.environ.get("CPA_KEY", "")
+
+# HeroSMS（SMS-Activate 兼容）配置
+HERO_SMS_BASE_URL = _get_str_env("HERO_SMS_BASE_URL", "https://hero-sms.com/stubs/handler_api.php")
+HERO_SMS_API_KEY = _get_str_env("HERO_SMS_API_KEY", "")
+HERO_SMS_COUNTRY = _get_int_env("HERO_SMS_COUNTRY", 52)
+HERO_SMS_SERVICE = _get_str_env("HERO_SMS_SERVICE", "dr")
+HERO_SMS_POLL_INTERVAL = _get_int_env("HERO_SMS_POLL_INTERVAL", 3)
+HERO_SMS_POLL_TIMEOUT = _get_int_env("HERO_SMS_POLL_TIMEOUT", 180)
 
 # 轮询邮件间隔/超时（秒）
 EMAIL_POLL_INTERVAL = _get_int_env("EMAIL_POLL_INTERVAL", 3)

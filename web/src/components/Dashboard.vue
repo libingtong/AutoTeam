@@ -30,7 +30,9 @@
             <tr class="text-gray-400 text-left border-b border-gray-800">
               <th class="px-4 py-3 font-medium">#</th>
               <th class="px-4 py-3 font-medium">邮箱</th>
+              <th class="px-4 py-3 font-medium">密码</th>
               <th class="px-4 py-3 font-medium">状态</th>
+              <th class="px-4 py-3 font-medium">类型</th>
               <th class="px-4 py-3 font-medium text-right">5h 剩余</th>
               <th class="px-4 py-3 font-medium text-right">周 剩余</th>
               <th class="px-4 py-3 font-medium">5h 重置</th>
@@ -42,12 +44,45 @@
             <tr v-for="(acc, i) in status.accounts" :key="acc.email"
               class="border-b border-gray-800/50 hover:bg-gray-800/30 transition">
               <td class="px-4 py-3 text-gray-500">{{ i + 1 }}</td>
-              <td class="px-4 py-3 font-mono text-xs">{{ acc.email }}</td>
+              <td class="px-4 py-3">
+                <div class="flex items-center gap-2">
+                  <span class="font-mono text-xs break-all">{{ acc.email }}</span>
+                  <button
+                    @click="copyField(`email:${acc.email}`, acc.email)"
+                    class="px-2 py-1 rounded border text-[11px] transition shrink-0"
+                    :class="copyState.key === `email:${acc.email}`
+                      ? 'bg-green-600/20 text-green-400 border-green-500/30'
+                      : 'bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border-gray-700'">
+                    {{ copyState.key === `email:${acc.email}` ? '已复制' : '复制' }}
+                  </button>
+                </div>
+              </td>
+              <td class="px-4 py-3">
+                <div class="flex items-center gap-2">
+                  <span class="font-mono text-xs text-gray-200">{{ acc.password || '-' }}</span>
+                  <button
+                    v-if="acc.password"
+                    @click="copyField(`password:${acc.email}`, acc.password)"
+                    class="px-2 py-1 rounded border text-[11px] transition shrink-0"
+                    :class="copyState.key === `password:${acc.email}`
+                      ? 'bg-green-600/20 text-green-400 border-green-500/30'
+                      : 'bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-white border-gray-700'">
+                    {{ copyState.key === `password:${acc.email}` ? '已复制' : '复制' }}
+                  </button>
+                </div>
+              </td>
               <td class="px-4 py-3">
                 <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium"
                   :class="statusClass(acc.status)">
                   <span class="w-1.5 h-1.5 rounded-full" :class="dotClass(acc.status)"></span>
                   {{ statusLabel(acc.status) }}
+                </span>
+              </td>
+              <td class="px-4 py-3">
+                <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium"
+                  :class="typeClass(acc)">
+                  <span class="w-1.5 h-1.5 rounded-full" :class="typeDotClass(acc)"></span>
+                  {{ typeLabel(acc) }}
                 </span>
               </td>
               <td class="px-4 py-3 text-right font-mono" :class="pctColor(quota(acc, 'primary'))">
@@ -176,6 +211,7 @@ const syncing = ref(false)
 const message = ref('')
 const exportData = ref(null)
 const copied = ref(false)
+const copyState = ref({ key: '', timer: null })
 const messageClass = ref('')
 const adminReady = computed(() => !!props.adminStatus?.configured)
 const actionDisabled = computed(() => !!props.runningTask || !adminReady.value)
@@ -213,6 +249,31 @@ function statusLabel(s) {
   return { active: 'Active', exhausted: 'Used up', standby: 'Standby', pending: 'Pending' }[s] || s
 }
 
+function accountType(acc) {
+  return (acc?.account_type || acc?.plan_type || '').toLowerCase()
+}
+
+function typeClass(acc) {
+  return {
+    team: 'bg-cyan-500/10 text-cyan-400',
+    free: 'bg-gray-500/10 text-gray-300',
+  }[accountType(acc)] || 'bg-gray-500/10 text-gray-500'
+}
+
+function typeDotClass(acc) {
+  return {
+    team: 'bg-cyan-400',
+    free: 'bg-gray-300',
+  }[accountType(acc)] || 'bg-gray-500'
+}
+
+function typeLabel(acc) {
+  return {
+    team: 'Team',
+    free: 'Free',
+  }[accountType(acc)] || '-'
+}
+
 function quota(acc, type) {
   const qi = props.status?.quota_cache?.[acc.email] || acc.last_quota
   if (!qi) return null
@@ -223,6 +284,32 @@ function quota(acc, type) {
 function quotaPct(acc, type) {
   const val = quota(acc, type)
   return val !== null ? `${val}%` : '-'
+}
+
+async function copyField(key, value) {
+  const text = String(value || '')
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+  }
+  if (copyState.value.timer) {
+    clearTimeout(copyState.value.timer)
+  }
+  copyState.value = {
+    key,
+    timer: setTimeout(() => {
+      copyState.value = { key: '', timer: null }
+    }, 1500),
+  }
 }
 
 function quotaReset(acc, type) {

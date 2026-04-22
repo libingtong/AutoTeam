@@ -3,9 +3,12 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
+from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -13,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from autoteam.accounts import build_gpt_password_lookup, resolve_account_password
 from autoteam.config import API_KEY
 from autoteam.textio import read_text
 
@@ -68,15 +72,51 @@ def check_auth(request: Request):
 
 
 class SetupConfig(BaseModel):
+    MAIL_PROVIDER: str = "cloudmail"
     CLOUDMAIL_BASE_URL: str = ""
     CLOUDMAIL_EMAIL: str = ""
     CLOUDMAIL_PASSWORD: str = ""
     CLOUDMAIL_DOMAIN: str = ""
+    OUTLOOK_TENANT_ID: str = "common"
+    OUTLOOK_CLIENT_ID: str = ""
+    OUTLOOK_CLIENT_SECRET: str = ""
+    OUTLOOK_REFRESH_TOKEN: str = ""
     CPA_URL: str = "http://127.0.0.1:8317"
     CPA_KEY: str = ""
+    HERO_SMS_API_KEY: str = ""
+    HERO_SMS_COUNTRY: str = "52"
+    HERO_SMS_SERVICE: str = "dr"
+    HERO_SMS_BASE_URL: str = "https://hero-sms.com/stubs/handler_api.php"
     PLAYWRIGHT_PROXY_URL: str = ""
     PLAYWRIGHT_PROXY_BYPASS: str = ""
     API_KEY: str = ""
+
+
+class MailboxImportPreviewParams(BaseModel):
+    content: str = ""
+    provider: str = "outlook"
+    tenant_id: str = "common"
+
+
+class MailboxImportCommitParams(MailboxImportPreviewParams):
+    overwrite_existing: bool = False
+
+
+class MailboxUpdateParams(BaseModel):
+    email: str | None = None
+    provider: str = "outlook"
+    password: str = ""
+    client_id: str = ""
+    oauth_token: str = ""
+    tenant_id: str = "common"
+    client_secret: str = ""
+
+
+class MailboxExtractParams(BaseModel):
+    sender_keyword: str = "openai"
+    subject_keyword: str = ""
+    within_minutes: int = 15
+    max_messages: int = 15
 
 
 @app.get("/api/setup/status")
@@ -110,7 +150,17 @@ def post_setup_save(config: SetupConfig):
     if not data.get("API_KEY"):
         data["API_KEY"] = _secrets.token_urlsafe(24)
 
-    clearable_fields = {"PLAYWRIGHT_PROXY_URL", "PLAYWRIGHT_PROXY_BYPASS"}
+    clearable_fields = {
+        "PLAYWRIGHT_PROXY_URL",
+        "PLAYWRIGHT_PROXY_BYPASS",
+        "OUTLOOK_CLIENT_ID",
+        "OUTLOOK_CLIENT_SECRET",
+        "OUTLOOK_REFRESH_TOKEN",
+        "HERO_SMS_API_KEY",
+        "HERO_SMS_COUNTRY",
+        "HERO_SMS_SERVICE",
+        "HERO_SMS_BASE_URL",
+    }
     for key, value in data.items():
         if value or key in clearable_fields:
             _write_env(key, value)
@@ -128,15 +178,37 @@ def post_setup_save(config: SetupConfig):
         importlib.reload(autoteam.cloudmail)
     except Exception:
         pass
+    try:
+        import autoteam.mail_provider
+
+        importlib.reload(autoteam.mail_provider)
+    except Exception:
+        pass
+    try:
+        import autoteam.hero_sms
+
+        importlib.reload(autoteam.hero_sms)
+    except Exception:
+        pass
+    try:
+        import autoteam.cpa_sync
+
+        importlib.reload(autoteam.cpa_sync)
+    except Exception:
+        pass
 
     # 验证连通性
     errors = []
-    from autoteam.setup_wizard import _verify_cloudmail, _verify_cpa
+    from autoteam.setup_wizard import _verify_cloudmail, _verify_cpa, _verify_hero_sms, _verify_outlook
 
     if not _verify_cloudmail():
         errors.append("CloudMail 连接失败")
+    if not _verify_outlook():
+        errors.append("Outlook 连接失败")
     if not _verify_cpa():
         errors.append("CPA 连接失败")
+    if not _verify_hero_sms():
+        errors.append("HeroSMS 连接失败")
 
     if errors:
         return JSONResponse(status_code=400, content={"message": "、".join(errors), "api_key": data["API_KEY"]})
@@ -146,6 +218,467 @@ def post_setup_save(config: SetupConfig):
     API_KEY = data["API_KEY"]
 
     return {"message": "配置保存成功", "api_key": data["API_KEY"], "configured": True}
+
+
+# ---------------------------------------------------------------------------
+# 邮箱管理 API
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/mailboxes")
+def get_mailboxes():
+    from autoteam.mailboxes import list_mailboxes
+
+    return [_sanitize_mailbox(item) for item in list_mailboxes(include_secrets=True)]
+
+
+@app.post("/api/mailboxes")
+def post_mailbox(params: MailboxUpdateParams):
+    from autoteam.mailboxes import upsert_mailbox
+
+    try:
+        saved, action = upsert_mailbox(
+            {
+                "email": params.email,
+                "provider": params.provider,
+                "password": params.password,
+                "client_id": params.client_id,
+                "oauth_token": params.oauth_token,
+                "tenant_id": params.tenant_id,
+                "client_secret": params.client_secret,
+                "source": "manual",
+            },
+            overwrite_existing=False,
+        )
+        return {"message": "邮箱已创建", "action": action, "mailbox": _sanitize_mailbox(saved, include_secrets=True)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/mailboxes/import/preview")
+def post_mailbox_import_preview(params: MailboxImportPreviewParams):
+    from autoteam.mailboxes import parse_mailbox_import_text
+
+    preview = parse_mailbox_import_text(
+        params.content,
+        provider=(params.provider or "outlook").strip().lower() or "outlook",
+        tenant_id=(params.tenant_id or "common").strip() or "common",
+    )
+    return _sanitize_mailbox_preview(preview)
+
+
+@app.post("/api/mailboxes/import/commit")
+def post_mailbox_import_commit(params: MailboxImportCommitParams):
+    from autoteam.mailboxes import parse_mailbox_import_text, upsert_mailbox
+
+    preview = parse_mailbox_import_text(
+        params.content,
+        provider=(params.provider or "outlook").strip().lower() or "outlook",
+        tenant_id=(params.tenant_id or "common").strip() or "common",
+    )
+
+    created = 0
+    updated = 0
+    skipped = 0
+    saved_mailboxes = []
+
+    for mailbox in preview["mailboxes"]:
+        if mailbox.get("exists") and not params.overwrite_existing:
+            skipped += 1
+            continue
+        saved, action = upsert_mailbox(mailbox, overwrite_existing=True)
+        saved_mailboxes.append(_sanitize_mailbox(saved))
+        if action == "created":
+            created += 1
+        else:
+            updated += 1
+
+    return {
+        "message": f"导入完成：新增 {created}，更新 {updated}，跳过 {skipped}",
+        "created": created,
+        "updated": updated,
+        "skipped": skipped,
+        "invalid_count": preview["invalid_count"],
+        "duplicates_in_input": preview["duplicates_in_input"],
+        "mailboxes": saved_mailboxes,
+    }
+
+
+@app.get("/api/mailboxes/{email}")
+def get_mailbox(email: str):
+    mailbox = _load_mailbox_or_404(email, include_secrets=True)
+    return _sanitize_mailbox(mailbox, include_secrets=True)
+
+
+@app.put("/api/mailboxes/{email}")
+def put_mailbox(email: str, params: MailboxUpdateParams):
+    from autoteam.mailboxes import update_mailbox
+
+    try:
+        saved = update_mailbox(
+            email,
+            {
+                "email": params.email,
+                "provider": params.provider,
+                "password": params.password,
+                "client_id": params.client_id,
+                "oauth_token": params.oauth_token,
+                "tenant_id": params.tenant_id,
+                "client_secret": params.client_secret,
+            },
+        )
+        return {"message": "邮箱已保存", "mailbox": _sanitize_mailbox(saved, include_secrets=True)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/mailboxes/{email}")
+def delete_mailbox_entry(email: str):
+    from autoteam.mailboxes import delete_mailbox
+
+    if not delete_mailbox(email):
+        raise HTTPException(status_code=404, detail="邮箱不存在")
+    return {"message": "邮箱已删除"}
+
+
+@app.post("/api/mailboxes/{email}/validate")
+def post_mailbox_validate(email: str):
+    mailbox = _load_mailbox_or_404(email, include_secrets=True)
+    return _validate_mailbox_record(mailbox)
+
+
+@app.post("/api/mailboxes/{email}/extract-code")
+def post_mailbox_extract_code(email: str, params: MailboxExtractParams = MailboxExtractParams()):
+    mailbox = _load_mailbox_or_404(email, include_secrets=True)
+    return _extract_mailbox_code(mailbox, params)
+
+
+def _hero_sms_client():
+    from autoteam.hero_sms import HeroSmsClient, HeroSmsError
+
+    try:
+        return HeroSmsClient()
+    except HeroSmsError as exc:
+        raise HTTPException(status_code=400, detail={"title": exc.title, "message": str(exc)}) from exc
+
+
+def _hero_sms_http_error(exc):
+    from autoteam.hero_sms import HeroSmsError
+
+    if isinstance(exc, HeroSmsError):
+        raise HTTPException(status_code=400, detail={"title": exc.title, "message": str(exc)}) from exc
+    raise exc
+
+
+_sms_sessions: dict[str, dict] = {}
+_SMS_SESSION_MAX_USES = 3
+
+
+def _serialize_sms_session(session: dict) -> dict:
+    pending_sms = session.get("pending_sms")
+    return {
+        "session_id": session["session_id"],
+        "activation_id": session["activation_id"],
+        "initial_activation_id": session["initial_activation_id"],
+        "phone_number": session["phone_number"],
+        "service": session["service"],
+        "country": session["country"],
+        "state": session["state"],
+        "completed_uses": session["completed_uses"],
+        "remaining_uses": max(0, session["max_uses"] - session["completed_uses"]),
+        "max_uses": session["max_uses"],
+        "round_index": session["round_index"],
+        "pending_sms": pending_sms,
+        "last_code": session.get("last_code"),
+        "history": list(session.get("history", [])),
+    }
+
+
+def _load_sms_session_or_404(session_id: str) -> dict:
+    session = _sms_sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="短信会话不存在")
+    return session
+
+
+def _sort_sms_items(items: list[dict]) -> list[dict]:
+    return sorted(items, key=lambda item: (str(item.get("date") or ""), str(item.get("id") or "")))
+
+
+def _pick_next_unseen_sms(session: dict, messages: list[dict]) -> dict | None:
+    seen_ids = {str(item) for item in session.get("seen_sms_ids", [])}
+    candidates = []
+    for message in messages:
+        sms_id = str(message.get("id") or "")
+        if not sms_id or sms_id in seen_ids:
+            continue
+        if not message.get("code"):
+            continue
+        candidates.append(message)
+    if not candidates:
+        return None
+    return _sort_sms_items(candidates)[-1]
+
+
+def _wait_for_session_sms(session: dict, timeout_seconds: int | None = None, poll_interval: int | None = None) -> dict:
+    if session.get("pending_sms"):
+        payload = _serialize_sms_session(session)
+        payload["sms"] = session["pending_sms"]
+        payload["code"] = session["pending_sms"].get("code")
+        return payload
+
+    if session["state"] != "waiting_code":
+        raise HTTPException(status_code=409, detail="当前短信会话不在等待验证码状态")
+
+    client = _hero_sms_client()
+    timeout_seconds = int(timeout_seconds or client.poll_timeout)
+    poll_interval = int(poll_interval or client.poll_interval)
+    deadline = time.time() + timeout_seconds
+
+    while time.time() < deadline:
+        messages = client.get_all_sms(session["activation_id"])
+        next_sms = _pick_next_unseen_sms(session, messages)
+        if next_sms:
+            session["pending_sms"] = next_sms
+            session["last_code"] = next_sms.get("code")
+            payload = _serialize_sms_session(session)
+            payload["sms"] = next_sms
+            payload["code"] = next_sms.get("code")
+            return payload
+        time.sleep(poll_interval)
+
+    payload = _serialize_sms_session(session)
+    payload["sms"] = None
+    payload["code"] = None
+    return payload
+
+
+class SmsActivationStartParams(BaseModel):
+    service: str = ""
+    country: int | None = None
+
+
+class SmsActivationWaitParams(BaseModel):
+    timeout_seconds: int | None = None
+    poll_interval: int | None = None
+
+
+class SmsSessionConfirmParams(BaseModel):
+    success: bool = True
+
+
+def _new_sms_session(activation, max_uses: int = _SMS_SESSION_MAX_USES) -> dict:
+    session_id = uuid.uuid4().hex
+    session = {
+        "session_id": session_id,
+        "activation_id": activation.activation_id,
+        "initial_activation_id": activation.activation_id,
+        "phone_number": activation.phone_number,
+        "service": activation.service,
+        "country": activation.country,
+        "max_uses": max_uses,
+        "completed_uses": 0,
+        "round_index": 1,
+        "state": "waiting_code",
+        "pending_sms": None,
+        "last_code": None,
+        "seen_sms_ids": [],
+        "history": [],
+    }
+    _sms_sessions[session_id] = session
+    return session
+
+
+@app.get("/api/sms/balance")
+def get_sms_balance():
+    """读取 HeroSMS 余额。"""
+    try:
+        client = _hero_sms_client()
+        return {"balance": client.get_balance()}
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+
+@app.post("/api/sms/activations/start")
+def post_sms_activation_start(params: SmsActivationStartParams = SmsActivationStartParams()):
+    """向 HeroSMS 请求一个接码号码。"""
+    try:
+        client = _hero_sms_client()
+        activation = client.get_number(service=params.service or None, country=params.country)
+        session = _new_sms_session(activation)
+        payload = asdict(activation)
+        payload["session_id"] = session["session_id"]
+        payload["max_uses"] = session["max_uses"]
+        return payload
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+
+@app.get("/api/sms/activations/{activation_id}")
+def get_sms_activation_status(activation_id: str):
+    """读取指定激活的当前状态。"""
+    try:
+        client = _hero_sms_client()
+        return asdict(client.get_status(activation_id))
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+
+@app.post("/api/sms/activations/{activation_id}/wait")
+def post_sms_activation_wait(activation_id: str, params: SmsActivationWaitParams = SmsActivationWaitParams()):
+    """轮询等待短信验证码。"""
+    try:
+        client = _hero_sms_client()
+        status = client.wait_for_code(
+            activation_id,
+            timeout_seconds=params.timeout_seconds,
+            poll_interval=params.poll_interval,
+        )
+        return asdict(status)
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+
+@app.post("/api/sms/activations/{activation_id}/complete")
+def post_sms_activation_complete(activation_id: str):
+    """标记激活完成。"""
+    try:
+        client = _hero_sms_client()
+        return {"activation_id": activation_id, "result": client.complete_activation(activation_id)}
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+
+@app.post("/api/sms/activations/{activation_id}/cancel")
+def post_sms_activation_cancel(activation_id: str):
+    """取消激活并释放号码。"""
+    try:
+        client = _hero_sms_client()
+        return {"activation_id": activation_id, "result": client.cancel_activation(activation_id)}
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+
+@app.get("/api/sms/sessions/{session_id}")
+def get_sms_session(session_id: str):
+    """读取短信会话状态。"""
+    return _serialize_sms_session(_load_sms_session_or_404(session_id))
+
+
+@app.post("/api/sms/sessions/{session_id}/wait")
+def post_sms_session_wait(session_id: str, params: SmsActivationWaitParams = SmsActivationWaitParams()):
+    """等待当前会话这一轮的新短信验证码。"""
+    session = _load_sms_session_or_404(session_id)
+    return _wait_for_session_sms(session, timeout_seconds=params.timeout_seconds, poll_interval=params.poll_interval)
+
+
+@app.post("/api/sms/sessions/{session_id}/confirm")
+def post_sms_session_confirm(session_id: str, params: SmsSessionConfirmParams = SmsSessionConfirmParams()):
+    """确认本轮验证码已成功使用。未达上限时可继续重激活同号。"""
+    session = _load_sms_session_or_404(session_id)
+    pending_sms = session.get("pending_sms")
+    if not pending_sms:
+        raise HTTPException(status_code=409, detail="当前没有待确认的短信验证码")
+
+    if not params.success:
+        sms_id = str(pending_sms.get("id") or "")
+        if sms_id:
+            session["seen_sms_ids"].append(sms_id)
+        session["pending_sms"] = None
+        session["last_code"] = None
+        session["state"] = "waiting_code"
+        payload = _serialize_sms_session(session)
+        payload["message"] = "当前验证码已丢弃，等待下一条短信"
+        return payload
+
+    try:
+        client = _hero_sms_client()
+        client.finish_activation(session["activation_id"])
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+    sms_id = str(pending_sms.get("id") or "")
+    if sms_id and sms_id not in session["seen_sms_ids"]:
+        session["seen_sms_ids"].append(sms_id)
+
+    session["completed_uses"] += 1
+    session["history"].append(
+        {
+            "round_index": session["round_index"],
+            "activation_id": session["activation_id"],
+            "sms_id": sms_id,
+            "code": pending_sms.get("code"),
+            "text": pending_sms.get("text"),
+            "date": pending_sms.get("date"),
+        }
+    )
+    session["pending_sms"] = None
+    session["last_code"] = None
+
+    if session["completed_uses"] >= session["max_uses"]:
+        session["state"] = "completed"
+        payload = _serialize_sms_session(session)
+        payload["message"] = "号码已完成全部可复用次数"
+        return payload
+
+    session["state"] = "ready_reactivate"
+    payload = _serialize_sms_session(session)
+    payload["message"] = "本轮完成，可重激活同号码进入下一轮"
+    return payload
+
+
+@app.post("/api/sms/sessions/{session_id}/reactivate")
+def post_sms_session_reactivate(session_id: str):
+    """重激活同号码，进入下一轮收码。"""
+    session = _load_sms_session_or_404(session_id)
+    if session["state"] != "ready_reactivate":
+        raise HTTPException(status_code=409, detail="当前短信会话不处于可重激活状态")
+    if session["completed_uses"] >= session["max_uses"]:
+        raise HTTPException(status_code=409, detail="当前号码已达到最大复用次数")
+
+    previous_activation_id = session["activation_id"]
+    try:
+        client = _hero_sms_client()
+        reactivated = client.reactivate(previous_activation_id)
+        baseline_messages = client.get_all_sms(reactivated.get("activation_id") or previous_activation_id)
+    except Exception as exc:
+        _hero_sms_http_error(exc)
+
+    session["activation_id"] = reactivated.get("activation_id") or previous_activation_id
+    session["phone_number"] = reactivated.get("phone_number") or session["phone_number"]
+    if session["activation_id"] != previous_activation_id:
+        session["seen_sms_ids"] = []
+    for message in baseline_messages:
+        sms_id = str(message.get("id") or "")
+        if sms_id and sms_id not in session["seen_sms_ids"]:
+            session["seen_sms_ids"].append(sms_id)
+    session["round_index"] = session["completed_uses"] + 1
+    session["state"] = "waiting_code"
+    session["pending_sms"] = None
+    session["last_code"] = None
+
+    payload = _serialize_sms_session(session)
+    payload["message"] = "同号码已重激活，可等待下一轮短信"
+    return payload
+
+
+@app.post("/api/sms/sessions/{session_id}/cancel")
+def post_sms_session_cancel(session_id: str):
+    """取消短信会话。"""
+    session = _load_sms_session_or_404(session_id)
+    if session["state"] == "waiting_code":
+        try:
+            client = _hero_sms_client()
+            client.cancel_activation(session["activation_id"])
+        except Exception as exc:
+            _hero_sms_http_error(exc)
+
+    session["state"] = "cancelled"
+    session["pending_sms"] = None
+    session["last_code"] = None
+    payload = _serialize_sms_session(session)
+    payload["message"] = "短信会话已取消"
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +896,33 @@ def _is_main_account_email(email: str | None) -> bool:
     return bool(_normalized_email(email)) and _normalized_email(email) == _normalized_email(get_admin_email())
 
 
+_AUTH_FILE_PLAN_TYPE_RE = re.compile(r"-(team|free|plus|pro|unknown)-[0-9a-f]{8}\.json$", re.IGNORECASE)
+
+
+def _normalize_plan_type(value: str | None) -> str:
+    value = (value or "").strip().lower()
+    return value
+
+
+def _detect_account_plan_type(acc: dict) -> str:
+    auth_file = (acc.get("auth_file") or "").strip()
+    if auth_file:
+        match = _AUTH_FILE_PLAN_TYPE_RE.search(Path(auth_file).name)
+        if match:
+            return match.group(1).lower()
+
+        try:
+            payload = json.loads(read_text(Path(auth_file)))
+        except Exception:
+            payload = None
+        if isinstance(payload, dict):
+            plan_type = _normalize_plan_type(payload.get("plan_type"))
+            if plan_type:
+                return plan_type
+
+    return _normalize_plan_type(acc.get("plan_type"))
+
+
 def _quota_snapshot_status(quota_info: dict | None) -> str:
     if not isinstance(quota_info, dict):
         return ""
@@ -396,6 +956,11 @@ def _resolve_status_auth_file(acc: dict) -> str:
 def _display_account_status(acc: dict, quota_snapshot: dict | None = None) -> str:
     status = acc.get("status", "")
     if not _is_main_account_email(acc.get("email")):
+        plan_type = _detect_account_plan_type(acc)
+        if plan_type == "free" and status in ("active", "exhausted", "pending"):
+            return "standby"
+        if status == "active" and not _resolve_status_auth_file(acc) and not plan_type and not acc.get("last_quota"):
+            return "standby"
         return status
 
     quota_status = _quota_snapshot_status(quota_snapshot) or _quota_snapshot_status(acc.get("last_quota"))
@@ -405,12 +970,220 @@ def _display_account_status(acc: dict, quota_snapshot: dict | None = None) -> st
     return "active" if _resolve_status_auth_file(acc) else status
 
 
-def _sanitize_account(acc: dict, quota_snapshot: dict | None = None) -> dict:
-    """脱敏账号信息（去掉 password 等敏感字段）"""
-    sanitized = {k: v for k, v in acc.items() if k not in ("password", "cloudmail_account_id")}
+def _sanitize_account(acc: dict, quota_snapshot: dict | None = None, password_lookup: dict | None = None) -> dict:
+    """脱敏账号信息（去掉 cloudmail 等内部字段）"""
+    sanitized = {k: v for k, v in acc.items() if k != "cloudmail_account_id"}
+    plan_type = _detect_account_plan_type(acc)
     sanitized["is_main_account"] = _is_main_account_email(acc.get("email"))
+    sanitized["plan_type"] = plan_type
+    sanitized["account_type"] = plan_type if plan_type in ("team", "free") else ""
+    sanitized["password"] = resolve_account_password(acc, password_lookup=password_lookup)
     sanitized["status"] = _display_account_status(acc, quota_snapshot)
     return sanitized
+
+
+def _mask_secret(value: str | None, head: int = 6, tail: int = 4) -> str:
+    value = str(value or "")
+    if not value:
+        return ""
+    if len(value) <= head + tail:
+        return "*" * len(value)
+    return f"{value[:head]}...{value[-tail:]}"
+
+
+def _sanitize_mailbox(mailbox: dict, *, include_secrets: bool = False) -> dict:
+    sanitized = dict(mailbox)
+    password = str(mailbox.get("password") or "")
+    oauth_token = str(mailbox.get("oauth_token") or "")
+    client_secret = str(mailbox.get("client_secret") or "")
+
+    sanitized["password_saved"] = bool(password)
+    sanitized["oauth_token_saved"] = bool(oauth_token)
+    sanitized["client_secret_saved"] = bool(client_secret)
+    sanitized["masked_password"] = _mask_secret(password, head=2, tail=0) if password else ""
+    sanitized["masked_oauth_token"] = _mask_secret(oauth_token)
+
+    if not include_secrets:
+        sanitized.pop("password", None)
+        sanitized.pop("oauth_token", None)
+        sanitized.pop("client_secret", None)
+
+    return sanitized
+
+
+def _sanitize_mailbox_preview(preview: dict) -> dict:
+    result = dict(preview)
+    masked_items = []
+    for item in preview.get("mailboxes", []):
+        masked_items.append(
+            {
+                "line_number": item.get("line_number"),
+                "email": item.get("email"),
+                "client_id": item.get("client_id"),
+                "provider": item.get("provider"),
+                "tenant_id": item.get("tenant_id"),
+                "exists": item.get("exists", False),
+                "duplicate_in_input": item.get("duplicate_in_input", False),
+                "masked_password": _mask_secret(item.get("password"), head=2, tail=0),
+                "masked_oauth_token": _mask_secret(item.get("oauth_token")),
+            }
+        )
+    result["mailboxes"] = masked_items
+    return result
+
+
+def _load_mailbox_or_404(email: str, *, include_secrets: bool = False) -> dict:
+    from autoteam.mailboxes import find_mailbox
+
+    mailbox = find_mailbox(email, include_secrets=include_secrets)
+    if not mailbox:
+        raise HTTPException(status_code=404, detail="邮箱不存在")
+    return mailbox
+
+
+def _outlook_client_for_mailbox(mailbox: dict):
+    from autoteam.mail_provider import OutlookMailClient
+
+    return OutlookMailClient(
+        client_id=mailbox.get("client_id"),
+        refresh_token=mailbox.get("oauth_token"),
+        tenant_id=mailbox.get("tenant_id") or "common",
+        client_secret=mailbox.get("client_secret") or "",
+    )
+
+
+def _iso_to_timestamp(value: str | None) -> float | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _validate_mailbox_record(mailbox: dict) -> dict:
+    from autoteam.mailboxes import MAILBOX_STATUS_INVALID, MAILBOX_STATUS_VALID, update_mailbox
+
+    if (mailbox.get("provider") or "").lower() != "outlook":
+        raise HTTPException(status_code=400, detail="当前只支持 Outlook 邮箱验证")
+
+    now = time.time()
+    try:
+        client = _outlook_client_for_mailbox(mailbox)
+        client.login()
+        probe = client.probe_mailbox_access()
+        profile = client.get_mailbox_profile()
+        profile_email = (profile.get("mail") or "").strip().lower()
+        if profile_email and profile_email != mailbox.get("email"):
+            raise RuntimeError(f"Token 对应邮箱为 {profile_email}，与当前记录不一致")
+
+        saved = update_mailbox(
+            mailbox["email"],
+            {
+                "status": MAILBOX_STATUS_VALID,
+                "last_checked_at": now,
+                "last_valid_at": now,
+                "last_error": "",
+            },
+        )
+        return {
+            "message": "邮箱验证成功",
+            "mailbox": _sanitize_mailbox(saved),
+            "profile": profile,
+            "probe": probe,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        saved = update_mailbox(
+            mailbox["email"],
+            {
+                "status": MAILBOX_STATUS_INVALID,
+                "last_checked_at": now,
+                "last_error": str(exc),
+            },
+        )
+        raise HTTPException(status_code=400, detail={"message": str(exc), "mailbox": _sanitize_mailbox(saved)})
+
+
+def _extract_mailbox_code(mailbox: dict, params: MailboxExtractParams) -> dict:
+    from autoteam.mailboxes import MAILBOX_STATUS_INVALID, MAILBOX_STATUS_VALID, update_mailbox
+
+    if (mailbox.get("provider") or "").lower() != "outlook":
+        raise HTTPException(status_code=400, detail="当前只支持 Outlook 邮箱提码")
+
+    now = time.time()
+
+    try:
+        client = _outlook_client_for_mailbox(mailbox)
+        emails = client.list_inbox_emails(size=max(1, params.max_messages))
+
+        threshold = now - max(1, params.within_minutes) * 60
+        sender_keyword = params.sender_keyword.strip().lower()
+        subject_keyword = params.subject_keyword.strip().lower()
+
+        for email in emails:
+            received_at = _iso_to_timestamp(email.get("receivedDateTime")) or (email.get("emailId", 0) / 1000)
+            if received_at and received_at < threshold:
+                continue
+            sender = str(email.get("sendEmail") or "").lower()
+            subject = str(email.get("subject") or "").lower()
+            if sender_keyword and sender_keyword not in sender:
+                continue
+            if subject_keyword and subject_keyword not in subject:
+                continue
+
+            code = client.extract_verification_code(email)
+            if not code:
+                continue
+
+            saved = update_mailbox(
+                mailbox["email"],
+                {
+                    "status": MAILBOX_STATUS_VALID,
+                    "last_checked_at": now,
+                    "last_valid_at": now,
+                    "last_error": "",
+                    "last_code": code,
+                    "last_code_at": now,
+                },
+            )
+            return {
+                "message": "提取验证码成功",
+                "code": code,
+                "mailbox": _sanitize_mailbox(saved),
+                "email": {
+                    "sender": email.get("sendEmail"),
+                    "subject": email.get("subject"),
+                    "receivedDateTime": email.get("receivedDateTime"),
+                },
+            }
+
+        saved = update_mailbox(
+            mailbox["email"],
+            {
+                "status": MAILBOX_STATUS_INVALID,
+                "last_checked_at": now,
+                "last_error": "未找到符合条件的验证码邮件",
+            },
+        )
+        raise HTTPException(
+            status_code=404,
+            detail={"message": "未找到符合条件的验证码邮件", "mailbox": _sanitize_mailbox(saved)},
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        saved = update_mailbox(
+            mailbox["email"],
+            {
+                "status": MAILBOX_STATUS_INVALID,
+                "last_checked_at": now,
+                "last_error": str(exc),
+            },
+        )
+        raise HTTPException(status_code=400, detail={"message": str(exc), "mailbox": _sanitize_mailbox(saved)})
 
 
 def _admin_status():
@@ -431,6 +1204,27 @@ def _main_codex_status():
         "in_progress": _main_codex_flow is not None,
         "step": _main_codex_step,
     }
+
+
+def _maybe_finish_main_codex_sync():
+    global _main_codex_flow
+
+    flow = _main_codex_flow
+    if not flow:
+        return None
+
+    if getattr(flow, "auth_code", None):
+        return _finish_main_codex_sync()
+
+    try:
+        step, _detail = _pw_executor.run(flow._detect_step)
+    except Exception:
+        return None
+
+    if step == "completed":
+        return _finish_main_codex_sync()
+
+    return None
 
 
 def _manual_account_status():
@@ -544,6 +1338,9 @@ def get_admin_status():
 @app.get("/api/main-codex/status")
 def get_main_codex_status():
     """获取主号 Codex 同步状态。"""
+    completed = _maybe_finish_main_codex_sync()
+    if completed:
+        return completed["codex"]
     return _main_codex_status()
 
 
@@ -580,8 +1377,15 @@ def post_admin_login_start(params: AdminEmailParams):
 
         def _do_start(email):
             api = ChatGPTTeamAPI()
-            result = api.begin_admin_login(email)
-            return api, result
+            try:
+                result = api.begin_admin_login(email)
+                return api, result
+            except Exception:
+                try:
+                    api.stop()
+                except Exception:
+                    pass
+                raise
 
         api, result = _pw_executor.run(_do_start, params.email.strip())
         step = result["step"]
@@ -826,7 +1630,7 @@ def post_main_codex_start():
         if step == "completed":
             _main_codex_flow = flow
             return _finish_main_codex_sync()
-        if step in ("password_required", "code_required"):
+        if step in ("password_required", "code_required", "phone_required"):
             return _set_pending_main_codex_sync(flow, step)
         _pw_executor.run(flow.stop)
         _playwright_lock.release()
@@ -851,7 +1655,7 @@ def post_main_codex_password(params: AdminPasswordParams):
         step = result["step"]
         if step == "completed":
             return _finish_main_codex_sync()
-        if step in ("password_required", "code_required"):
+        if step in ("password_required", "code_required", "phone_required"):
             _main_codex_step = step
             return {"status": step, "codex": _main_codex_status()}
         raise HTTPException(status_code=400, detail=result.get("detail") or "主号 Codex 密码登录失败")
@@ -881,7 +1685,7 @@ def post_main_codex_code(params: AdminCodeParams):
         step = result["step"]
         if step == "completed":
             return _finish_main_codex_sync()
-        if step in ("password_required", "code_required"):
+        if step in ("password_required", "code_required", "phone_required"):
             _main_codex_step = step
             return {"status": step, "codex": _main_codex_status()}
         raise HTTPException(status_code=400, detail=result.get("detail") or "主号 Codex 验证码登录失败")
@@ -978,7 +1782,44 @@ def get_accounts():
     from autoteam.accounts import load_accounts
 
     accounts = load_accounts()
-    return [_sanitize_account(a) for a in accounts]
+    password_lookup = build_gpt_password_lookup()
+    return [_sanitize_account(a, password_lookup=password_lookup) for a in accounts]
+
+
+@app.get("/api/gpt-accounts")
+def get_gpt_accounts():
+    """获取 GPT 账号台账。"""
+    from autoteam.accounts import load_gpt_accounts
+
+    accounts = []
+    for acc in load_gpt_accounts():
+        accounts.append(
+            {
+                "email": acc.get("email", ""),
+                "password": acc.get("password", ""),
+                "source": acc.get("source", ""),
+                "created_at": acc.get("created_at"),
+                "last_registered_at": acc.get("last_registered_at"),
+                "auth_file": acc.get("auth_file"),
+                "last_codex_login_at": acc.get("last_codex_login_at"),
+            }
+        )
+
+    accounts.sort(key=lambda item: item.get("last_registered_at") or item.get("created_at") or 0, reverse=True)
+    return accounts
+
+
+@app.get("/api/gpt-accounts/export")
+def export_gpt_accounts():
+    """导出全部 GPT 账号，格式：邮箱----密码。"""
+    from autoteam.accounts import export_gpt_accounts_text, load_gpt_accounts
+
+    return {
+        "count": len(load_gpt_accounts()),
+        "filename": f"gpt-accounts-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.txt",
+        "content": export_gpt_accounts_text(),
+        "format": "email----password",
+    }
 
 
 @app.get("/api/accounts/{email}/codex-auth")
@@ -1029,7 +1870,8 @@ def get_active():
     """获取活跃账号"""
     from autoteam.accounts import get_active_accounts
 
-    return [_sanitize_account(a) for a in get_active_accounts()]
+    password_lookup = build_gpt_password_lookup()
+    return [_sanitize_account(a, password_lookup=password_lookup) for a in get_active_accounts()]
 
 
 @app.get("/api/accounts/standby")
@@ -1038,7 +1880,8 @@ def get_standby():
     from autoteam.accounts import get_standby_accounts
 
     accounts = get_standby_accounts()
-    return [_sanitize_account(a) for a in accounts]
+    password_lookup = build_gpt_password_lookup()
+    return [_sanitize_account(a, password_lookup=password_lookup) for a in accounts]
 
 
 @app.delete("/api/accounts/{email}")
@@ -1137,7 +1980,6 @@ def post_account_login(params: LoginAccountParams):
 
     def _run():
         from autoteam.accounts import STATUS_ACTIVE, update_account
-        from autoteam.cloudmail import CloudMailClient
         from autoteam.codex_auth import (
             check_codex_quota,
             login_codex_via_browser,
@@ -1145,15 +1987,16 @@ def post_account_login(params: LoginAccountParams):
             quota_result_resets_at,
             save_auth_file,
         )
+        from autoteam.mail_provider import create_mail_client_for_account
 
-        mail_client = CloudMailClient()
-        mail_client.login()
+        mail_client = create_mail_client_for_account(acc)
         bundle = login_codex_via_browser(email, acc.get("password", ""), mail_client=mail_client)
         if bundle:
             auth_file = save_auth_file(bundle)
-            update_account(email, auth_file=auth_file)
+            plan_type = _normalize_plan_type(bundle.get("plan_type")) or "unknown"
+            update_account(email, auth_file=auth_file, plan_type=plan_type)
             # 登录成功且是 team plan，自动标记为 active
-            if bundle.get("plan_type") == "team":
+            if plan_type == "team":
                 update_account(email, status=STATUS_ACTIVE, last_active_at=time.time())
                 # 查一下额度并保存快照
                 token = bundle.get("access_token")
@@ -1171,11 +2014,13 @@ def post_account_login(params: LoginAccountParams):
                             quota_exhausted_at=time.time(),
                             quota_resets_at=quota_result_resets_at(info) or int(time.time() + 18000),
                         )
+            else:
+                update_account(email, status="standby")
             # 同步到 CPA
             from autoteam.cpa_sync import sync_to_cpa
 
             sync_to_cpa()
-            return {"email": email, "plan": bundle.get("plan_type"), "auth_file": auth_file}
+            return {"email": email, "plan": plan_type, "auth_file": auth_file}
         raise RuntimeError(f"Codex 登录失败: {email}")
 
     task = _start_task(f"login:{email}", _run, {"email": email})
@@ -1190,6 +2035,7 @@ def get_status():
 
     accounts = load_accounts()
     quota_cache = {}
+    password_lookup = build_gpt_password_lookup()
 
     for acc in accounts:
         if acc["status"] != STATUS_ACTIVE and not _is_main_account_email(acc.get("email")):
@@ -1213,7 +2059,7 @@ def get_status():
         except Exception:
             pass
 
-    sanitized_accounts = [_sanitize_account(a, quota_cache.get(a.get("email"))) for a in accounts]
+    sanitized_accounts = [_sanitize_account(a, quota_cache.get(a.get("email")), password_lookup) for a in accounts]
 
     summary = {
         "active": sum(1 for a in sanitized_accounts if a["status"] == STATUS_ACTIVE),
@@ -1268,7 +2114,7 @@ def post_sync_accounts():
 
 
 @app.get("/api/team/members")
-def get_team_members():
+def get_team_members(refresh: bool = False):
     """获取 Team 全部成员（包括手动添加的外部成员）"""
     from autoteam.admin_state import get_admin_session_token, get_chatgpt_account_id
 
@@ -1288,7 +2134,7 @@ def get_team_members():
             chatgpt = ChatGPTTeamAPI()
             chatgpt.start()
             try:
-                members, invites = fetch_team_state(chatgpt)
+                members, invites = fetch_team_state(chatgpt, force_refresh=refresh)
                 local_emails = {a["email"].lower() for a in load_accounts()}
 
                 result = []
@@ -1351,6 +2197,7 @@ def post_team_member_remove(params: TeamMemberRemoveParams):
         account_id = get_chatgpt_account_id()
 
         def _do_remove_team_member():
+            from autoteam.account_ops import mark_team_state_cache_dirty
             from autoteam.chatgpt_api import ChatGPTTeamAPI
 
             chatgpt = ChatGPTTeamAPI()
@@ -1364,6 +2211,8 @@ def post_team_member_remove(params: TeamMemberRemoveParams):
                     action_text = "移出 Team"
 
                 result = chatgpt._api_fetch("DELETE", path)
+                if result["status"] in (200, 204):
+                    mark_team_state_cache_dirty(account_id=account_id)
                 return result, action_text
             finally:
                 chatgpt.stop()
@@ -1714,7 +2563,7 @@ def start_server(host: str = "0.0.0.0", port: int = 8787):
     # 首次启动检查配置
     from autoteam.setup_wizard import check_and_setup
 
-    check_and_setup(interactive=True)
+    check_and_setup(interactive=True, verify_cloudmail=False)
 
     # 重新读取 API_KEY（可能刚刚被向导写入）
     global API_KEY

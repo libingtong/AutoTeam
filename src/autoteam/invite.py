@@ -16,6 +16,7 @@ ChatGPT Team 自动邀请 + 注册工具
     python invite.py
 """
 
+import json
 import logging
 import os
 import sys
@@ -24,13 +25,34 @@ import time
 from playwright.sync_api import sync_playwright
 
 from autoteam.chatgpt_api import ChatGPTTeamAPI
-from autoteam.cloudmail import CloudMailClient
 from autoteam.config import get_playwright_launch_options
+from autoteam.mail_provider import create_mail_client
 
 logger = logging.getLogger(__name__)
 
 MAIL_TIMEOUT = int(os.environ.get("MAIL_TIMEOUT", "180"))
 SCREENSHOT_DIR = "screenshots"
+_INVITE_EMAIL_SELECTORS = [
+    'input[name="email"]',
+    'input[type="email"]',
+    'input[placeholder*="email" i]',
+    'input[id="email"]',
+    "#email-input",
+    'input[autocomplete="email"]',
+    'input[autocomplete="username"]',
+]
+_INVITE_PASSWORD_SELECTORS = [
+    'input[name="password"]',
+    'input[type="password"]',
+    'input[id="password"]',
+]
+_INVITE_CODE_SELECTORS = [
+    'input[name="code"]',
+    'input[placeholder*="code" i]',
+    'input[placeholder*="验证" i]',
+    'input[type="text"]',
+    'input[inputmode="numeric"]',
+]
 
 
 def screenshot(page, name):
@@ -63,6 +85,129 @@ def find_visible(page, selectors, label="元素", timeout=3000):
         except Exception:
             continue
     return None
+
+
+def _page_excerpt(page, limit=240):
+    try:
+        return page.locator("body").inner_text(timeout=1500)[:limit].replace("\n", " ")
+    except Exception:
+        return ""
+
+
+def _capture_invite_step_debug(page, stage):
+    os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+    payload = {
+        "stage": stage,
+        "url": page.url,
+        "body_excerpt": _page_excerpt(page, limit=500),
+    }
+    try:
+        payload = page.evaluate(
+            """(stage) => {
+                const pick = (el) => {
+                    if (!el) return null;
+                    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    const attrs = {};
+                    for (const name of ['type', 'name', 'id', 'placeholder', 'autocomplete', 'role', 'aria-label']) {
+                        const value = el.getAttribute && el.getAttribute(name);
+                        if (value) attrs[name] = value;
+                    }
+                    if ('value' in el && typeof el.value === 'string') {
+                        attrs.value = el.value;
+                    }
+                    return {tag: el.tagName.toLowerCase(), text: text.slice(0, 120), attrs};
+                };
+                return {
+                    stage,
+                    url: location.href,
+                    title: document.title,
+                    body_excerpt: (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 500),
+                    active_element: pick(document.activeElement),
+                    interactive: Array.from(document.querySelectorAll('input, button, a, select, textarea'))
+                        .slice(0, 30)
+                        .map(pick),
+                };
+            }""",
+            stage,
+        )
+    except Exception as exc:
+        payload["error"] = str(exc)
+
+    path = os.path.join(SCREENSHOT_DIR, f"{stage}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    logger.info("[注册] 已记录页面调试信息: %s", path)
+    return {"path": path, "payload": payload}
+
+
+def _log_invite_step_failure(page, stage, reason, **extra):
+    debug = _capture_invite_step_debug(page, stage)
+    payload = debug.get("payload", {}) if isinstance(debug, dict) else {}
+    summary = {
+        "stage": stage,
+        "reason": reason,
+        "url": payload.get("url") or page.url,
+        "title": payload.get("title", ""),
+        "body_excerpt": payload.get("body_excerpt", ""),
+        "active_element": payload.get("active_element"),
+        "interactive": (payload.get("interactive") or [])[:12],
+        "debug_path": debug.get("path") if isinstance(debug, dict) else "",
+    }
+    if extra:
+        summary["extra"] = extra
+    logger.warning("[注册] 步骤失败调试 | payload=%s", json.dumps(summary, ensure_ascii=False))
+    return debug
+
+
+def _detect_invite_register_step(page):
+    url = (page.url or "").lower()
+    if "email-verification" in url:
+        return "code"
+    if "about-you" in url:
+        return "profile"
+    if "create-account/password" in url or url.endswith("/password"):
+        return "password"
+    if "chatgpt.com" in url and "auth" not in url:
+        return "completed"
+
+    try:
+        if find_visible(page, _INVITE_PASSWORD_SELECTORS, timeout=300):
+            return "password"
+    except Exception:
+        pass
+
+    try:
+        otp_inputs = page.locator('input[maxlength="1"], input[inputmode="numeric"], input[name="code"]').all()
+        if otp_inputs:
+            return "code"
+    except Exception:
+        pass
+
+    try:
+        if page.locator('input[name="name"], [role="spinbutton"]').first.is_visible(timeout=300):
+            return "profile"
+    except Exception:
+        pass
+
+    try:
+        if find_visible(page, _INVITE_EMAIL_SELECTORS, timeout=300):
+            return "email"
+    except Exception:
+        pass
+
+    if "log-in-or-create-account" in url or url.endswith("/auth/login"):
+        return "email"
+    return "unknown"
+
+
+def _wait_for_invite_register_step(page, allowed_steps, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        step = _detect_invite_register_step(page)
+        if step in allowed_steps:
+            return step
+        time.sleep(0.5)
+    return _detect_invite_register_step(page)
 
 
 def wait_for_cloudflare(page, max_wait=60):
@@ -103,24 +248,64 @@ def register_with_invite(page, invite_link, email, mail_client, password=None):
 
     # 输入邮箱
     logger.info("[注册] 输入邮箱: %s", email)
-    email_input = find_visible(
-        page,
-        [
-            'input[name="email"]',
-            'input[type="email"]',
-            'input[placeholder*="email" i]',
-            'input[id="email"]',
-            "#email-input",
-            'input[autocomplete="email"]',
-        ],
-        "邮箱输入框",
-    )
+    email_step = _wait_for_invite_register_step(page, {"email", "password", "code", "profile", "completed"}, timeout=10)
+    logger.info("[注册] 邮箱步骤检测: %s | URL: %s", email_step, page.url)
+    email_input = None
 
-    if email_input:
-        email_input.fill(email)
+    if email_step == "email":
+        email_input = find_visible(page, _INVITE_EMAIL_SELECTORS, "邮箱输入框")
+        if not email_input:
+            logger.warning("[注册] 邮箱步骤未发现邮箱输入框，停止后续流程 | URL: %s | body=%s", page.url, _page_excerpt(page))
+            screenshot(page, "reg_03_missing_email_input.png")
+            _log_invite_step_failure(
+                page,
+                "reg_03_missing_email_input",
+                "email_step_without_visible_input",
+                expected_step="email",
+                attempted_selectors=_INVITE_EMAIL_SELECTORS,
+            )
+            return False, password
+
+        try:
+            current_value = ""
+            try:
+                current_value = (email_input.input_value(timeout=500) or "").strip()
+            except Exception:
+                current_value = ""
+
+            if email_input.is_editable(timeout=500):
+                email_input.fill(email)
+                logger.info("[注册] 邮箱已填入 | before=%s after=%s", current_value, email)
+            elif current_value.lower() == email.lower():
+                logger.info("[注册] 邮箱框已自动填入且不可编辑: %s", current_value)
+            else:
+                logger.warning(
+                    "[注册] 邮箱框不可编辑且值异常，停止后续流程 | expected=%s actual=%s",
+                    email,
+                    current_value,
+                )
+                screenshot(page, "reg_03_invalid_prefilled_email.png")
+                _log_invite_step_failure(
+                    page,
+                    "reg_03_invalid_prefilled_email",
+                    "email_input_readonly_with_unexpected_value",
+                    expected_email=email,
+                    actual_value=current_value,
+                )
+                return False, password
+        except Exception as exc:
+            logger.warning("[注册] 填写邮箱失败，停止后续流程: %s", exc)
+            screenshot(page, "reg_03_email_fill_failed.png")
+            _log_invite_step_failure(
+                page,
+                "reg_03_email_fill_failed",
+                "email_fill_exception",
+                error=str(exc),
+            )
+            return False, password
+
         time.sleep(1)
 
-        # 点击 Continue
         find_and_click(
             page,
             [
@@ -132,18 +317,25 @@ def register_with_invite(page, invite_link, email, mail_client, password=None):
         )
         time.sleep(5)
         screenshot(page, "reg_03_after_email.png")
+        next_step = _wait_for_invite_register_step(page, {"email", "password", "code", "profile", "completed"}, timeout=10)
+        logger.info("[注册] 提交邮箱后状态: %s | URL: %s", next_step, page.url)
+    elif email_step in {"password", "code", "profile", "completed"}:
+        logger.info("[注册] 邀请链接已跳过邮箱步骤: %s", email_step)
     else:
-        logger.info("[注册] 未找到邮箱输入框，可能页面已自动填入")
-        screenshot(page, "reg_03_no_email_input.png")
+        logger.warning("[注册] 无法确认邮箱步骤，停止后续流程 | URL: %s | body=%s", page.url, _page_excerpt(page))
+        screenshot(page, "reg_03_unknown_email_step.png")
+        _log_invite_step_failure(
+            page,
+            "reg_03_unknown_email_step",
+            "unable_to_classify_step_before_email_submit",
+            detected_step=email_step,
+        )
+        return False, password
 
     # 可能需要输入密码（注册流程）
     pwd_input = find_visible(
         page,
-        [
-            'input[name="password"]',
-            'input[type="password"]',
-            'input[id="password"]',
-        ],
+        _INVITE_PASSWORD_SELECTORS,
         "密码输入框",
         timeout=5000,
     )
@@ -152,7 +344,7 @@ def register_with_invite(page, invite_link, email, mail_client, password=None):
         if not password:
             import uuid
 
-            password = f"Tmp_{uuid.uuid4().hex[:12]}!"
+            password = f"Tmp_{uuid.uuid4().hex[:14]}!A"
         logger.info("[注册] 设置密码: %s", password)
         pwd_input.fill(password)
         time.sleep(1)
@@ -216,13 +408,7 @@ def register_with_invite(page, invite_link, email, mail_client, password=None):
     else:
         code_input = find_visible(
             page,
-            [
-                'input[name="code"]',
-                'input[placeholder*="code" i]',
-                'input[placeholder*="验证" i]',
-                'input[type="text"]',
-                'input[inputmode="numeric"]',
-            ],
+            _INVITE_CODE_SELECTORS,
             "验证码输入框",
         )
         if code_input:
@@ -357,7 +543,7 @@ def run():
 
     try:
         # Step 1: 创建临时邮箱
-        mail_client = CloudMailClient()
+        mail_client = create_mail_client()
         mail_client.login()
         account_id, email = mail_client.create_temp_email()
         logger.info("[邀请] 临时邮箱: %s", email)

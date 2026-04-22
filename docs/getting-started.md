@@ -54,7 +54,7 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/cnitlrt/AutoTeam.git
+git clone https://github.com/libingtong/AutoTeam.git
 cd AutoTeam
 
 # Linux 一键安装（uv、依赖、Playwright、pre-commit）
@@ -73,7 +73,7 @@ uv run playwright install chromium
 ### 方式二：Docker 部署
 
 ```bash
-git clone https://github.com/cnitlrt/AutoTeam.git
+git clone https://github.com/libingtong/AutoTeam.git
 cd AutoTeam
 mkdir -p data
 docker compose up -d

@@ -29,7 +29,7 @@ def test_cmd_rotate_skips_google_accounts_during_auto_reuse(monkeypatch):
     monkeypatch.setattr(manager, "sync_account_states", lambda: events.append(("sync_account_states", None)))
     monkeypatch.setattr(manager, "cmd_check", lambda: events.append(("cmd_check", None)))
     monkeypatch.setattr(manager, "ChatGPTTeamAPI", lambda: chatgpt)
-    monkeypatch.setattr(manager, "CloudMailClient", lambda: _FakeMailClient())
+    monkeypatch.setattr(manager, "create_mail_client", lambda: _FakeMailClient())
     monkeypatch.setattr(manager, "load_accounts", lambda: [])
     monkeypatch.setattr(manager, "get_team_member_count", lambda _chatgpt: next(count_values))
     monkeypatch.setattr(

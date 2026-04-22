@@ -15,9 +15,18 @@
             <span v-if="!field.optional" class="text-red-400">*</span>
             <span v-if="field.key === 'API_KEY'" class="text-gray-500 text-xs ml-1">（留空自动生成）</span>
           </label>
-          <input
+          <select
+            v-if="field.key === 'MAIL_PROVIDER'"
             v-model="form[field.key]"
-            :type="field.key.includes('PASSWORD') || field.key.includes('KEY') ? 'password' : 'text'"
+            class="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-lg text-sm text-white focus:outline-none focus:border-blue-500"
+          >
+            <option value="cloudmail">cloudmail</option>
+            <option value="outlook">outlook</option>
+          </select>
+          <input
+            v-else
+            v-model="form[field.key]"
+            :type="isSecretField(field.key) ? 'password' : 'text'"
             :placeholder="field.default || ''"
             class="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded-lg text-sm text-white focus:outline-none focus:border-blue-500"
           />
@@ -56,6 +65,10 @@ onMounted(async () => {
     messageClass.value = 'bg-red-500/10 text-red-400 border-red-500/20'
   }
 })
+
+function isSecretField(key) {
+  return key.includes('PASSWORD') || key.includes('KEY') || key.includes('SECRET') || key.includes('TOKEN')
+}
 
 async function save() {
   saving.value = true

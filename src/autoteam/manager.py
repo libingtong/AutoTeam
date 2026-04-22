@@ -22,26 +22,31 @@ import getpass
 import json
 import logging
 import os
+import random
+import re
 import sys
 import time
 from pathlib import Path
 
-from autoteam.account_ops import delete_managed_account, fetch_team_state
+from autoteam.account_ops import delete_managed_account, fetch_team_state, mark_team_state_cache_dirty
 from autoteam.accounts import (
     STATUS_ACTIVE,
     STATUS_EXHAUSTED,
     STATUS_PENDING,
     STATUS_STANDBY,
     add_account,
+    detect_account_plan_type,
     find_account,
     get_standby_accounts,
     load_accounts,
+    load_gpt_accounts,
+    normalize_plan_type,
+    record_gpt_account,
     save_accounts,
     update_account,
 )
 from autoteam.admin_state import get_admin_email, get_admin_state_summary, get_chatgpt_account_id
 from autoteam.chatgpt_api import ChatGPTTeamAPI
-from autoteam.cloudmail import CloudMailClient
 from autoteam.codex_auth import (
     MainCodexSyncFlow,
     _click_primary_auth_button,
@@ -58,6 +63,7 @@ from autoteam.codex_auth import (
 )
 from autoteam.config import get_playwright_launch_options
 from autoteam.cpa_sync import sync_from_cpa, sync_main_codex_to_cpa, sync_to_cpa
+from autoteam.mail_provider import create_mail_client, create_mail_client_for_account
 from autoteam.textio import read_text, write_text
 
 logger = logging.getLogger(__name__)
@@ -71,6 +77,22 @@ def _normalized_email(value: str | None) -> str:
 
 def _is_main_account_email(email: str | None) -> bool:
     return bool(_normalized_email(email)) and _normalized_email(email) == _normalized_email(get_admin_email())
+
+
+def _profile_name_from_email(email: str | None) -> str:
+    local = _normalized_email(email).split("@", 1)[0]
+    local = re.sub(r"\d+$", "", local)
+    parts = [part for part in re.split(r"[^a-zA-Z]+", local) if part]
+    if not parts and local:
+        parts = [re.sub(r"[^a-zA-Z]", "", local)]
+    parts = [part for part in parts if part]
+    if not parts:
+        return "User"
+    return " ".join(part.capitalize() for part in parts[:3])
+
+
+def _random_profile_age() -> int:
+    return random.randint(25, 38)
 
 
 _GOOGLE_AUTO_REUSE_DOMAINS = {"gmail.com", "googlemail.com"}
@@ -95,6 +117,63 @@ def _auto_reuse_skip_reason(acc: dict | None) -> str | None:
     if provider == "google":
         return "Google 登录账号暂不支持自动复用"
     return None
+
+
+def _status_for_plan_type(plan_type: str, *, default: str = STATUS_STANDBY) -> str:
+    return STATUS_ACTIVE if normalize_plan_type(plan_type) == "team" else default
+
+
+def _has_auth_file(acc: dict | None) -> bool:
+    auth_file = ((acc or {}).get("auth_file") or "").strip()
+    return bool(auth_file) and Path(auth_file).exists()
+
+
+def _use_outlook_mailbox_pool():
+    from autoteam.config import MAIL_PROVIDER
+
+    return (MAIL_PROVIDER or "cloudmail").strip().lower() == "outlook"
+
+
+def _get_account_create_strategy() -> str:
+    from autoteam.config import ACCOUNT_CREATE_STRATEGY
+
+    strategy = (ACCOUNT_CREATE_STRATEGY or "direct").strip().lower()
+    if strategy in {"direct", "invite_first"}:
+        return strategy
+
+    logger.warning("[创建] 未知建号策略 %r，回退到 direct", strategy)
+    return "direct"
+
+
+def _select_outlook_mailbox_for_signup():
+    from autoteam.mailboxes import list_mailboxes
+
+    used_emails = {_normalized_email(item.get("email")) for item in load_accounts()}
+    used_emails.update(_normalized_email(item.get("email")) for item in load_gpt_accounts())
+
+    priority = {
+        "valid": 0,
+        "unverified": 1,
+        "invalid": 2,
+    }
+    candidates = []
+    for mailbox in list_mailboxes(include_secrets=True):
+        email = _normalized_email(mailbox.get("email"))
+        if not email or email in used_emails:
+            continue
+        if (mailbox.get("provider") or "").lower() != "outlook":
+            continue
+        if not mailbox.get("password"):
+            continue
+        if not mailbox.get("client_id") or not mailbox.get("oauth_token"):
+            continue
+        candidates.append(mailbox)
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda item: (priority.get(item.get("status"), 9), item.get("created_at") or 0))
+    return candidates[0]
 
 
 def sync_account_states(chatgpt_api=None):
@@ -140,11 +219,26 @@ def sync_account_states(chatgpt_api=None):
     for acc in accounts:
         email = acc["email"].lower()
         in_team = email in team_emails
+        plan_type = detect_account_plan_type(acc)
+        stored_plan_type = normalize_plan_type(acc.get("plan_type"))
 
-        if in_team and acc["status"] in (STATUS_STANDBY, STATUS_PENDING):
-            acc["status"] = STATUS_ACTIVE
+        if plan_type and plan_type != stored_plan_type:
+            acc["plan_type"] = plan_type
             changed = True
-        elif not in_team and acc["status"] == STATUS_ACTIVE:
+
+        if plan_type == "free" and acc["status"] in (STATUS_ACTIVE, STATUS_EXHAUSTED, STATUS_PENDING):
+            acc["status"] = STATUS_STANDBY
+            changed = True
+        elif in_team and acc["status"] in (STATUS_STANDBY, STATUS_PENDING):
+            if plan_type == "team" or _has_auth_file(acc):
+                acc["status"] = STATUS_ACTIVE
+            else:
+                acc["status"] = STATUS_STANDBY
+            changed = True
+        elif not in_team and acc["status"] in (STATUS_ACTIVE, STATUS_EXHAUSTED):
+            acc["status"] = STATUS_STANDBY
+            changed = True
+        elif acc["status"] == STATUS_ACTIVE and not _has_auth_file(acc) and not plan_type and not acc.get("last_quota"):
             acc["status"] = STATUS_STANDBY
             changed = True
 
@@ -183,7 +277,8 @@ def sync_account_states(chatgpt_api=None):
                     continue
                 # 判断是否在 Team 中
                 in_team = email in team_emails
-                status = STATUS_ACTIVE if in_team else STATUS_STANDBY
+                plan_type = normalize_plan_type(auth_data.get("plan_type"))
+                status = STATUS_ACTIVE if in_team and plan_type != "free" else STATUS_STANDBY
                 accounts.append(
                     {
                         "email": email,
@@ -191,6 +286,7 @@ def sync_account_states(chatgpt_api=None):
                         "cloudmail_account_id": None,
                         "status": status,
                         "auth_file": str(auth_file),
+                        "plan_type": plan_type,
                         "quota_exhausted_at": None,
                         "quota_resets_at": None,
                         "created_at": time.time(),
@@ -398,8 +494,13 @@ def cmd_check():
                 email_l = email.lower()
 
                 if email_l in team_emails:
-                    logger.info("[检查] pending 账号已在 Team 中，转为 active: %s", email)
-                    update_account(email, status=STATUS_ACTIVE)
+                    target_status = (
+                        STATUS_ACTIVE
+                        if detect_account_plan_type(acc) == "team" or _has_auth_file(acc)
+                        else STATUS_STANDBY
+                    )
+                    logger.info("[检查] pending 账号已在 Team 中，转为 %s: %s", target_status, email)
+                    update_account(email, status=target_status)
                     continue
 
                 if email_l in invite_emails:
@@ -408,7 +509,7 @@ def cmd_check():
 
                 logger.warning("[检查] pending 账号为失败孤儿，删除: %s", email)
                 if mail_client is None:
-                    mail_client = CloudMailClient()
+                    mail_client = create_mail_client()
                     mail_client.login()
                 delete_managed_account(
                     email,
@@ -566,17 +667,21 @@ def cmd_check():
     # auth_error + 无认证文件的统一重新登录 Codex
     if auth_error_list:
         logger.info("[检查] 重新登录 %d 个 token 失效的账号...", len(auth_error_list))
-        mail_client = CloudMailClient()
-        mail_client.login()
         for acc in auth_error_list:
             email = acc["email"]
             password = acc.get("password", "")
             logger.info("[%s] 重新 Codex 登录...", email)
+            mail_client = create_mail_client_for_account(acc)
             bundle = login_codex_via_browser(email, password, mail_client=mail_client)
             if bundle:
                 auth_file = save_auth_file(bundle)
-                update_account(email, auth_file=auth_file)
+                plan_type = normalize_plan_type(bundle.get("plan_type")) or "unknown"
+                update_account(email, auth_file=auth_file, plan_type=plan_type)
                 logger.info("[%s] token 已更新", email)
+                if plan_type != "team":
+                    logger.warning("[%s] 重新登录后 plan=%s，标记为 standby", email, plan_type)
+                    update_account(email, status=STATUS_STANDBY)
+                    continue
                 # 重新检查额度
                 status_str, info = _check_and_refresh(find_account(load_accounts(), email))
                 if status_str == "exhausted":
@@ -625,19 +730,10 @@ def remove_from_team(chatgpt_api, email, *, return_status=False):
         return "failed" if return_status else False
 
     account_id = get_chatgpt_account_id()
-    # 先获取成员列表找到 user_id
-    path = f"/backend-api/accounts/{account_id}/users"
-    result = chatgpt_api._api_fetch("GET", path)
-
-    if result["status"] != 200:
-        logger.error("[Team] 获取成员列表失败: %d", result["status"])
-        return "failed" if return_status else False
-
     try:
-        data = json.loads(result["body"])
-        members = data.get("items", data.get("users", data.get("members", [])))
-    except Exception:
-        logger.error("[Team] 解析成员列表失败")
+        members, _ = fetch_team_state(chatgpt_api)
+    except Exception as exc:
+        logger.error("[Team] 获取成员列表失败: %s", exc)
         return "failed" if return_status else False
 
     # 找到对应邮箱的成员
@@ -659,6 +755,7 @@ def remove_from_team(chatgpt_api, email, *, return_status=False):
 
     if result["status"] in (200, 204):
         logger.info("[Team] 已将 %s 移出 Team", email)
+        mark_team_state_cache_dirty(account_id=account_id)
         return "removed" if return_status else True
     else:
         logger.error("[Team] 移除 %s 失败: %d %s", email, result["status"], result["body"][:200])
@@ -678,7 +775,124 @@ def invite_to_team(chatgpt_api, email, seat_type="default"):
                 logger.info("[Team] 尝试 usage_based 方式...")
                 return invite_to_team(chatgpt_api, email, seat_type="usage_based")
             return False
+        mark_team_state_cache_dirty()
     return status == 200
+
+
+def _wait_for_invite_link(mail_client, email, timeout=MAIL_TIMEOUT):
+    logger.info("[邀请] 等待邀请邮件到达 %s... (超时 %ds)", email, timeout)
+    start = time.time()
+
+    while time.time() - start < timeout:
+        try:
+            emails = mail_client.search_emails_by_recipient(email, size=10)
+        except Exception as exc:
+            logger.warning("[邀请] 搜索邀请邮件失败: %s", exc)
+            emails = []
+
+        for em in emails:
+            sender = (em.get("sendEmail") or "").lower()
+            if "openai" not in sender:
+                continue
+            invite_link = mail_client.extract_invite_link(em)
+            if invite_link:
+                logger.info("[邀请] 已获取邀请链接: %s", email)
+                return invite_link
+
+        elapsed = int(time.time() - start)
+        logger.info("[邀请] 邀请邮件未到达，继续等待... (%ds)", elapsed)
+        time.sleep(3)
+
+    return None
+
+
+def _record_invite_registration(email, password, source):
+    acc = find_account(load_accounts(), email) or {}
+    auth_file = acc.get("auth_file")
+    kwargs = {"source": source}
+    if auth_file:
+        kwargs["auth_file"] = auth_file
+        kwargs["codex_login_at"] = time.time()
+    record_gpt_account(email, password, **kwargs)
+
+
+def _complete_invited_signup(chatgpt_api, mail_client, email, password, *, source):
+    invite_link = _wait_for_invite_link(mail_client, email)
+    if not invite_link:
+        logger.warning("[邀请] 未等到邀请邮件，保留 pending: %s", email)
+        return None
+
+    if chatgpt_api and chatgpt_api.browser:
+        chatgpt_api.stop()
+
+    registered_email = _complete_registration(email, password, invite_link, mail_client)
+    if not registered_email:
+        logger.warning("[邀请] 注册未完成，保留 pending: %s", email)
+        return None
+
+    _record_invite_registration(registered_email, password, source)
+    return registered_email
+
+
+def _invite_register_account(chatgpt_api, mail_client, email, password, *, source, cloudmail_account_id=None):
+    own_chatgpt = None
+    try:
+        if not chatgpt_api or not chatgpt_api.browser:
+            own_chatgpt = ChatGPTTeamAPI()
+            own_chatgpt.start()
+            chatgpt_api = own_chatgpt
+
+        add_account(email, password, cloudmail_account_id=cloudmail_account_id)
+
+        if not invite_to_team(chatgpt_api, email, seat_type="usage_based"):
+            logger.error("[邀请] 主号发邀请失败: %s", email)
+            delete_managed_account(
+                email,
+                remove_remote=False,
+                remove_cloudmail=bool(cloudmail_account_id),
+                sync_cpa_after=False,
+                mail_client=mail_client,
+            )
+            return None
+
+        logger.info("[邀请] 主号已发邀请，继续等待注册: %s", email)
+        return _complete_invited_signup(chatgpt_api, mail_client, email, password, source=source)
+    finally:
+        if own_chatgpt and own_chatgpt.browser:
+            own_chatgpt.stop()
+
+
+def _ensure_reinvite_team_access(chatgpt_api, email):
+    """旧号复用前，先确保它已在当前 Team 或至少已有待接受邀请。"""
+    own_chatgpt = None
+    email_l = (email or "").lower()
+
+    try:
+        if not chatgpt_api or not chatgpt_api.browser:
+            own_chatgpt = ChatGPTTeamAPI()
+            own_chatgpt.start()
+            chatgpt_api = own_chatgpt
+
+        members, invites = fetch_team_state(chatgpt_api)
+        team_emails = {(m.get("email", "") or "").lower() for m in members}
+        invite_emails = {(inv.get("email_address") or inv.get("email") or "").lower() for inv in invites}
+
+        if email_l in team_emails:
+            logger.info("[轮转] 旧账号已在 Team 中，无需重邀: %s", email)
+            return True
+
+        if email_l in invite_emails:
+            logger.info("[轮转] 旧账号已有待接受邀请，继续登录: %s", email)
+            return True
+
+        logger.info("[轮转] 旧账号当前不在 Team，先补邀请: %s", email)
+        if not invite_to_team(chatgpt_api, email, seat_type="default"):
+            logger.warning("[轮转] 旧账号补邀请失败: %s", email)
+            return False
+        return True
+    finally:
+        if own_chatgpt and own_chatgpt.browser:
+            own_chatgpt.stop()
 
 
 def _complete_registration(email, password, invite_link, mail_client):
@@ -706,12 +920,23 @@ def _complete_registration(email, password, invite_link, mail_client):
     bundle = login_codex_via_browser(email, password, mail_client=mail_client)
     if bundle:
         auth_file = save_auth_file(bundle)
-        update_account(email, status=STATUS_ACTIVE, auth_file=auth_file, last_active_at=time.time())
-        logger.info("[注册] 账号就绪: %s", email)
+        plan_type = normalize_plan_type(bundle.get("plan_type")) or "unknown"
+        account_status = _status_for_plan_type(plan_type)
+        update_account(
+            email,
+            status=account_status,
+            auth_file=auth_file,
+            plan_type=plan_type,
+            last_active_at=time.time(),
+        )
+        if account_status == STATUS_ACTIVE:
+            logger.info("[注册] 账号就绪: %s", email)
+        else:
+            logger.warning("[注册] 账号已加入 Team，但 Codex 当前落在 %s workspace: %s", plan_type, email)
         return email
     else:
-        update_account(email, status=STATUS_ACTIVE)
-        logger.warning("[注册] 账号已加入 Team 但 Codex 登录失败: %s", email)
+        update_account(email, status=STATUS_STANDBY)
+        logger.warning("[注册] 账号已加入 Team 但 Codex 登录失败，转为 standby: %s", email)
         return email
 
 
@@ -759,9 +984,9 @@ def _check_pending_invites(chatgpt_api, mail_client):
         # 确保本地有账号记录
         acc = find_account(load_accounts(), inv_email)
         if acc:
-            password = acc.get("password", f"Tmp_{uuid.uuid4().hex[:12]}!")
+            password = acc.get("password", f"Tmp_{uuid.uuid4().hex[:14]}!A")
         else:
-            password = f"Tmp_{uuid.uuid4().hex[:12]}!"
+            password = f"Tmp_{uuid.uuid4().hex[:14]}!A"
             add_account(inv_email, password)
 
         # 关闭 ChatGPT 浏览器再注册
@@ -772,6 +997,20 @@ def _check_pending_invites(chatgpt_api, mail_client):
             completed.append(email)
 
     return completed
+
+
+def _resume_pending_invites(chatgpt_api, mail_client):
+    """确保 invite-first 在没有现成管理员浏览器时也能优先续跑 pending invites。"""
+    own_chatgpt = None
+    try:
+        if not chatgpt_api or not chatgpt_api.browser:
+            own_chatgpt = ChatGPTTeamAPI()
+            own_chatgpt.start()
+            chatgpt_api = own_chatgpt
+        return _check_pending_invites(chatgpt_api, mail_client)
+    finally:
+        if own_chatgpt and own_chatgpt.browser:
+            own_chatgpt.stop()
 
 
 def _is_email_in_team(email):
@@ -1032,11 +1271,13 @@ def _wait_for_direct_step_change(page, current_step, timeout=15):
     return _detect_direct_register_step(page)
 
 
-def _complete_direct_about_you(page):
+def _complete_direct_about_you(page, email: str | None = None):
     """尽量完成 about-you 页面，兼容不同生日字段顺序。"""
     if "about-you" not in (page.url or "").lower():
         return True
 
+    profile_name = _profile_name_from_email(email)
+    profile_age = str(_random_profile_age())
     birthday_orders = [
         ("1995", "06", "15"),
         ("06", "15", "1995"),
@@ -1052,7 +1293,8 @@ def _complete_direct_about_you(page):
             if name_input.is_visible(timeout=2000):
                 try:
                     if name_input.is_editable(timeout=500):
-                        name_input.fill("User")
+                        name_input.fill(profile_name)
+                        logger.info("[直接注册] 填入用户名: %s", profile_name)
                         time.sleep(0.3)
                 except Exception:
                     pass
@@ -1096,8 +1338,8 @@ def _complete_direct_about_you(page):
                     'input[name="age"], input[placeholder*="年龄"], input[placeholder*="Age"]'
                 ).first
                 if age_input.is_visible(timeout=2000) and age_input.is_editable(timeout=500):
-                    age_input.fill("25")
-                    logger.info("[直接注册] 填入年龄: 25")
+                    age_input.fill(profile_age)
+                    logger.info("[直接注册] 填入年龄: %s", profile_age)
             except Exception:
                 pass
 
@@ -1384,7 +1626,7 @@ def _register_direct_once(mail_client, email, password, cloudmail_account_id=Non
         logger.info("[直接注册] 当前 URL: %s", page.url)
 
         try:
-            _complete_direct_about_you(page)
+            _complete_direct_about_you(page, email=email)
         except Exception as exc:
             logger.warning("[直接注册] about-you 步骤异常: %s | URL: %s", exc, page.url)
 
@@ -1420,7 +1662,7 @@ def create_account_direct(mail_client):
     import uuid
 
     account_id, email = mail_client.create_temp_email()
-    password = f"Tmp_{uuid.uuid4().hex[:12]}!"
+    password = f"Tmp_{uuid.uuid4().hex[:14]}!A"
 
     success = False
     for attempt in range(3):
@@ -1447,18 +1689,136 @@ def create_account_direct(mail_client):
         return None
 
     add_account(email, password, cloudmail_account_id=account_id)
+    record_gpt_account(email, password, source="direct_register")
 
     # Step 4: Codex 登录
     bundle = login_codex_via_browser(email, password, mail_client=mail_client)
     if bundle:
         auth_file = save_auth_file(bundle)
-        update_account(email, status=STATUS_ACTIVE, auth_file=auth_file, last_active_at=time.time())
-        logger.info("[直接注册] 账号就绪: %s", email)
+        plan_type = normalize_plan_type(bundle.get("plan_type")) or "unknown"
+        account_status = _status_for_plan_type(plan_type)
+        record_gpt_account(
+            email,
+            password,
+            source="direct_register",
+            auth_file=auth_file,
+            codex_login_at=time.time(),
+        )
+        update_account(
+            email,
+            status=account_status,
+            auth_file=auth_file,
+            plan_type=plan_type,
+            last_active_at=time.time(),
+        )
+        if account_status == STATUS_ACTIVE:
+            logger.info("[直接注册] 账号就绪: %s", email)
+        else:
+            logger.warning("[直接注册] Codex 当前落在 %s workspace，账号转为 standby: %s", plan_type, email)
         return email
     else:
-        update_account(email, status=STATUS_ACTIVE)
-        logger.warning("[直接注册] 账号已加入 Team 但 Codex 登录失败: %s", email)
+        update_account(email, status=STATUS_STANDBY)
+        logger.warning("[直接注册] 账号已加入 Team 但 Codex 登录失败，转为 standby: %s", email)
         return email
+
+
+def create_account_from_mailbox_pool(mailbox):
+    """使用邮箱管理池中的 Outlook 邮箱直接注册。"""
+    email = _normalized_email(mailbox.get("email"))
+    password = mailbox.get("password", "")
+    if not email or not password:
+        logger.error("[邮箱池] 邮箱记录不完整，无法用于注册")
+        return None
+
+    mail_client = create_mail_client_for_account(mailbox, email=email)
+    logger.info("[邮箱池] 使用 Outlook 邮箱注册: %s", email)
+
+    success = False
+    for attempt in range(3):
+        logger.info("[邮箱池] 开始第 %d/3 次注册尝试: %s", attempt + 1, email)
+        success = _register_direct_once(mail_client, email, password)
+        if success:
+            break
+
+        if _is_email_in_team(email):
+            logger.info("[邮箱池] 远端确认账号已在 Team 中，视为注册成功: %s", email)
+            success = True
+            break
+
+        if attempt < 2:
+            logger.warning("[邮箱池] 注册失败且账号不在 Team 中，60 秒后重试: %s", email)
+            time.sleep(60)
+
+    if not success:
+        logger.error("[邮箱池] 连续 3 次注册失败: %s", email)
+        return None
+
+    add_account(email, password)
+    record_gpt_account(email, password, source="mailbox_pool")
+
+    bundle = login_codex_via_browser(email, password, mail_client=mail_client)
+    if bundle:
+        auth_file = save_auth_file(bundle)
+        plan_type = normalize_plan_type(bundle.get("plan_type")) or "unknown"
+        account_status = _status_for_plan_type(plan_type)
+        record_gpt_account(
+            email,
+            password,
+            source="mailbox_pool",
+            auth_file=auth_file,
+            codex_login_at=time.time(),
+        )
+        update_account(
+            email,
+            status=account_status,
+            auth_file=auth_file,
+            plan_type=plan_type,
+            last_active_at=time.time(),
+        )
+        if account_status == STATUS_ACTIVE:
+            logger.info("[邮箱池] 账号就绪: %s", email)
+        else:
+            logger.warning("[邮箱池] Codex 当前落在 %s workspace，账号转为 standby: %s", plan_type, email)
+        return email
+
+    update_account(email, status=STATUS_STANDBY)
+    logger.warning("[邮箱池] 账号已加入 Team 但 Codex 登录失败，转为 standby: %s", email)
+    return email
+
+
+def create_account_via_invite(chatgpt_api, mail_client):
+    """CloudMail 临时邮箱：先邀请，再注册。"""
+    import uuid
+
+    account_id, email = mail_client.create_temp_email()
+    password = f"Tmp_{uuid.uuid4().hex[:14]}!A"
+    return _invite_register_account(
+        chatgpt_api,
+        mail_client,
+        email,
+        password,
+        source="invite_register",
+        cloudmail_account_id=account_id,
+    )
+
+
+def create_account_from_mailbox_pool_via_invite(chatgpt_api, mailbox):
+    """Outlook 邮箱池：先邀请，再注册。"""
+    email = _normalized_email(mailbox.get("email"))
+    password = mailbox.get("password", "")
+    if not email or not password:
+        logger.error("[邮箱池] 邮箱记录不完整，无法用于邀请注册")
+        return None
+
+    mail_client = create_mail_client_for_account(mailbox, email=email)
+    logger.info("[邮箱池] 使用 Outlook 邮箱邀请注册: %s", email)
+    return _invite_register_account(
+        chatgpt_api,
+        mail_client,
+        email,
+        password,
+        source="mailbox_pool_invite",
+    )
 
 
 def create_new_account(chatgpt_api, mail_client):
@@ -1466,13 +1826,40 @@ def create_new_account(chatgpt_api, mail_client):
     创建新账号。优先用直接注册模式（域名自动加入 workspace）。
     chatgpt_api 可为 None（直接注册不需要）。
     """
-    # 先检查 pending invites
+    strategy = _get_account_create_strategy()
+
+    # 已有管理员会话时，始终先尝试续跑 pending invites。
     if chatgpt_api and chatgpt_api.browser:
         logger.info("[创建] 先检查 pending invites...")
         completed = _check_pending_invites(chatgpt_api, mail_client)
         if completed:
             logger.info("[创建] 从 pending invites 完成了 %d 个账号", len(completed))
             return completed[0]
+
+    # invite_first 下，即使当前没有现成管理员浏览器，也要先检查远端 pending invites。
+    if strategy == "invite_first" and not (chatgpt_api and chatgpt_api.browser):
+        logger.info("[创建] invite_first 模式：自起管理员会话检查 pending invites...")
+        completed = _resume_pending_invites(chatgpt_api, mail_client)
+        if completed:
+            logger.info("[创建] 从 pending invites 完成了 %d 个账号", len(completed))
+            return completed[0]
+
+    if _use_outlook_mailbox_pool():
+        mailbox = _select_outlook_mailbox_for_signup()
+        if mailbox:
+            if strategy == "invite_first":
+                logger.info("[创建] 使用 Outlook 邮箱池 + 邀请注册策略...")
+                return create_account_from_mailbox_pool_via_invite(chatgpt_api, mailbox)
+
+            logger.info("[创建] 使用 Outlook 邮箱池...")
+            if chatgpt_api and chatgpt_api.browser:
+                chatgpt_api.stop()
+            return create_account_from_mailbox_pool(mailbox)
+        logger.warning("[创建] Outlook 邮箱池中没有可用邮箱，回退到 CloudMail 直接注册")
+
+    if strategy == "invite_first":
+        logger.info("[创建] 使用邀请注册模式...")
+        return create_account_via_invite(chatgpt_api, mail_client)
 
     # 直接注册模式（不需要邀请）
     logger.info("[创建] 使用直接注册模式...")
@@ -1489,7 +1876,11 @@ def reinvite_account(chatgpt_api, mail_client, acc):
     email = acc["email"]
     password = acc.get("password", "")
 
-    logger.info("[轮转] 恢复旧账号: %s（统一 OAuth 登录）", email)
+    logger.info("[轮转] 恢复旧账号: %s（先补邀请，再统一 OAuth 登录）", email)
+
+    if not _ensure_reinvite_team_access(chatgpt_api, email):
+        update_account(email, status=STATUS_STANDBY)
+        return False
 
     # 关闭 ChatGPT API 浏览器避免冲突
     if chatgpt_api and chatgpt_api.browser:
@@ -1548,7 +1939,7 @@ def cmd_rotate(target_seats=5):
     def ensure_mail():
         nonlocal mail_client
         if not mail_client:
-            mail_client = CloudMailClient()
+            mail_client = create_mail_client()
             mail_client.login()
         return mail_client
 
@@ -1786,7 +2177,7 @@ def cmd_add():
     """手动添加一个新账号"""
     chatgpt = ChatGPTTeamAPI()
     chatgpt.start()
-    mail_client = CloudMailClient()
+    mail_client = create_mail_client()
     mail_client.login()
 
     try:
@@ -2020,13 +2411,11 @@ def get_team_member_count(chatgpt_api):
     if not account_id:
         logger.error("[Team] account_id 为空，无法查询成员数")
         return -1
-    path = f"/backend-api/accounts/{account_id}/users"
-    result = chatgpt_api._api_fetch("GET", path)
-    if result["status"] != 200:
-        logger.error("[Team] 获取成员列表失败: %d %s", result["status"], result["body"][:200])
+    try:
+        members, _ = fetch_team_state(chatgpt_api)
+    except Exception as exc:
+        logger.error("[Team] 获取成员列表失败: %s", exc)
         return -1
-    data = json.loads(result["body"])
-    members = data.get("items", data.get("users", data.get("members", [])))
     return len(members)
 
 
@@ -2034,7 +2423,7 @@ def cmd_fill(target=5):
     """检测 Team 成员数，不足 target 则自动添加新账号补满"""
     chatgpt = ChatGPTTeamAPI()
     chatgpt.start()
-    mail_client = CloudMailClient()
+    mail_client = create_mail_client()
     mail_client.login()
 
     try:

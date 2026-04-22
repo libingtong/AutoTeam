@@ -48,9 +48,13 @@
 
       <TeamMembers v-else-if="currentPage === 'team'" />
 
+      <MailboxesPage v-else-if="currentPage === 'mailboxes'" />
+
       <PoolPage v-else-if="currentPage === 'pool'"
         :running-task="busyTask" :admin-status="adminStatus"
         @task-started="onTaskStarted" @refresh="refresh" />
+
+      <GptAccountsPage v-else-if="currentPage === 'gpt-accounts'" />
 
       <SyncPage v-else-if="currentPage === 'sync'"
         :running-task="busyTask" :admin-status="adminStatus"
@@ -78,7 +82,9 @@ import SetupPage from './components/SetupPage.vue'
 import Sidebar from './components/Sidebar.vue'
 import Dashboard from './components/Dashboard.vue'
 import TeamMembers from './components/TeamMembers.vue'
+import MailboxesPage from './components/MailboxesPage.vue'
 import PoolPage from './components/PoolPage.vue'
+import GptAccountsPage from './components/GptAccountsPage.vue'
 import SyncPage from './components/SyncPage.vue'
 import TaskHistoryPage from './components/TaskHistoryPage.vue'
 import LogViewer from './components/LogViewer.vue'

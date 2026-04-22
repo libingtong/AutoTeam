@@ -87,3 +87,47 @@ def test_get_standby_accounts_orders_recovered_first_and_skips_main_account(tmp_
     assert standby[1]["_quota_recovered"] is True
     assert standby[2]["_quota_recovered"] is False
     assert accounts.get_next_reusable_account()["email"] == "always@example.com"
+
+
+def test_record_gpt_account_persists_separate_ledger_and_export(tmp_path, monkeypatch):
+    gpt_accounts_file = tmp_path / "gpt_accounts.json"
+    monkeypatch.setattr(accounts, "GPT_ACCOUNTS_FILE", gpt_accounts_file)
+
+    accounts.record_gpt_account("user@example.com", "secret", source="direct_register")
+
+    created = accounts.load_gpt_accounts()
+
+    assert created == [
+        {
+            "email": "user@example.com",
+            "password": "secret",
+            "source": "direct_register",
+            "created_at": created[0]["created_at"],
+            "last_registered_at": created[0]["last_registered_at"],
+            "auth_file": None,
+            "last_codex_login_at": None,
+        }
+    ]
+    assert accounts.export_gpt_accounts_text() == "user@example.com----secret"
+
+
+def test_record_gpt_account_blank_password_does_not_overwrite_existing_password(tmp_path, monkeypatch):
+    gpt_accounts_file = tmp_path / "gpt_accounts.json"
+    monkeypatch.setattr(accounts, "GPT_ACCOUNTS_FILE", gpt_accounts_file)
+
+    accounts.record_gpt_account("user@example.com", "secret", source="direct_register")
+    accounts.record_gpt_account(
+        "user@example.com",
+        "",
+        source="manual_oauth",
+        auth_file="/tmp/auth.json",
+        codex_login_at=123.0,
+    )
+
+    saved = accounts.load_gpt_accounts()
+
+    assert len(saved) == 1
+    assert saved[0]["password"] == "secret"
+    assert saved[0]["source"] == "manual_oauth"
+    assert saved[0]["auth_file"] == "/tmp/auth.json"
+    assert saved[0]["last_codex_login_at"] == 123.0

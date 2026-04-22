@@ -2,7 +2,7 @@
   <div>
     <div class="flex items-center justify-between mb-6">
       <h2 class="text-xl font-bold text-white">Team 成员</h2>
-      <button @click="fetchMembers" :disabled="loading"
+      <button @click="fetchMembers(true)" :disabled="loading"
         class="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 text-sm rounded-lg border border-gray-700 transition disabled:opacity-50">
         {{ loading ? '加载中...' : '刷新' }}
       </button>
@@ -124,11 +124,11 @@ function memberKey(member) {
   return `${member.type}:${member.user_id}:${member.email}`
 }
 
-async function fetchMembers() {
+async function fetchMembers(forceRefresh = false) {
   loading.value = true
   error.value = ''
   try {
-    data.value = await api.getTeamMembers()
+    data.value = await api.getTeamMembers(forceRefresh)
     saveCache(data.value)
   } catch (e) {
     error.value = e.message
@@ -153,7 +153,7 @@ async function removeMember(member) {
     try {
       localStorage.removeItem(CACHE_KEY)
     } catch {}
-    await fetchMembers()
+    await fetchMembers(true)
   } catch (e) {
     error.value = e.message
   } finally {
