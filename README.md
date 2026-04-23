@@ -20,6 +20,14 @@
 
 > **免责声明**：本项目仅供学习和研究用途。使用本工具可能违反 OpenAI 的服务条款，包括但不限于自动化操作、多账号管理等。使用者需自行承担所有风险，包括账号封禁、IP 限制等后果。作者不对任何因使用本工具造成的损失承担责任。
 
+## 最近更新
+
+- 已接入 **Outlook OAuth / Microsoft Graph** 收验证码，支持独立邮箱资产管理、批量导入、Token 验证与手动提码
+- 已新增 **GPT 账号台账** 与一键导出，可单独保留“注册成功但 Codex 尚未登录成功”的账号资料
+- 已接入 **HeroSMS** 短信接码 API，支持同号码最多三轮复用的会话模型
+- 新号创建支持 **`direct` / `invite_first`** 两种策略，优先续跑已有 `pending invite`
+- 仪表盘补充 **邮箱 / 密码 / plan_type 展示与复制**，并修正 `free` / `team` 状态识别
+
 ## 特性
 
 | | 功能 | 描述 |
@@ -27,6 +35,8 @@
 | 📧 | **自动注册** | CloudMail 临时邮箱 + Playwright 自动注册 |
 | 🔐 | **Codex OAuth** | 自动登录 Codex，无密码时可走 CloudMail 或 Outlook 邮箱验证码 |
 | ✉️ | **邮箱管理** | 独立管理 Outlook 邮箱、OAuth Token，支持批量导入、验证、手动提码 |
+| 📒 | **GPT 账号台账** | 独立保存注册成功账号，可一键导出 `邮箱----密码` |
+| 📱 | **HeroSMS 接码** | 已接入短信号码申请、轮询、确认、三轮复用会话 API |
 | 🔑 | **手动 OAuth 导入** | 支持 localhost 自动回调，也支持手动粘贴回调 URL |
 | 🔄 | **智能轮转** | 额度不足自动移出，旧号恢复后优先复用 |
 | ☁️ | **CPA 双向同步** | 本地 active 上传到 CPA，也可从 CPA 反向导入 |
@@ -63,7 +73,7 @@ uv run autoteam api
 uv run autoteam rotate
 ```
 
-首次启动会自动引导配置 CloudMail、CPA、API Key；也支持切到 Outlook OAuth 2.0 收验证码，并验证连通性。
+首次启动会自动引导配置 CloudMail、CPA、API Key；也支持切到 Outlook OAuth 2.0 收验证码，并可选接入 HeroSMS 短信能力。
 
 ### Docker 部署
 
@@ -91,6 +101,8 @@ docker compose up -d
 | `sync` | 同步认证文件到 CPA |
 | `pull-cpa` | 从 CPA 反向同步认证文件到本地 |
 | `admin-login` | 管理员登录 |
+| `admin-session` | 手动导入管理员 `session_token` |
+| `main-codex-sync` | 单独同步主号 Codex 认证到 CPA |
 
 更多参数与接口说明见 [API 文档](docs/api.md)。
 
@@ -104,6 +116,7 @@ docker compose up -d
 | 👥 Team 成员 | 全部 Team 成员（含外部成员） |
 | ✉️ 邮箱管理 | 导入 Outlook 邮箱、验证 Token、手动提取验证码 |
 | 🔁 账号池操作 | 轮转、检查、补满、添加、清理等会直接改变账号池状态的操作 |
+| 📒 GPT 台账 | 查看注册成功账号并一键导出邮箱/密码 |
 | 🔄 同步中心 | 同步账号、同步 CPA、拉取 CPA 等对账/同步动作 |
 | 🔐 OAuth 登录 | 生成认证链接；优先自动接收 localhost 回调，失败时也可手动粘贴回调 URL |
 | 📜 任务历史 | 查看后台任务执行状态、参数、耗时与结果 |
@@ -126,12 +139,14 @@ docker compose up -d
 - 需要维持固定数量的 Team 可用席位
 - 需要把 Codex 认证文件同步到 CLIProxyAPI
 - 需要在 Web 面板里完成日常轮转、对账、OAuth 导入
+- 需要混合使用 CloudMail、Outlook 邮箱池、短信接码能力完成注册与登录
 
 ## 已知限制
 
 - **IP 风险** — VPS 的 IP 容易被 OpenAI/Cloudflare 标记，建议使用住宅代理
 - **并发限制** — 同一时间只允许一个 Playwright 操作
 - **验证码** — OpenAI 验证码有效期短，网络延迟可能导致过期
+- **HeroSMS 自动填码** — 当前已完成后端 API / 会话层，浏览器注册链路的自动填码仍在完善
 
 更多详见 [常见问题](docs/troubleshooting.md)
 
