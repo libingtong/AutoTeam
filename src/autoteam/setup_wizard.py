@@ -28,6 +28,8 @@ REQUIRED_CONFIGS = [
     ("OUTLOOK_REFRESH_TOKEN", "Outlook OAuth Refresh Token（可选）", "", True),
     ("CPA_URL", "CPA (CLIProxyAPI) 地址", "http://127.0.0.1:8317", False),
     ("CPA_KEY", "CPA 管理密钥", "", False),
+    ("SUB2API_URL", "Sub2API 地址（可选）", "", True),
+    ("SUB2API_ADMIN_KEY", "Sub2API Admin API Key（可选）", "", True),
     ("HERO_SMS_API_KEY", "HeroSMS API Key（可选，开启短信接码）", "", True),
     ("HERO_SMS_COUNTRY", "HeroSMS 国家代码（可选，默认泰国 52）", "52", True),
     ("HERO_SMS_SERVICE", "HeroSMS 服务代码（可选，默认 OpenAI=dr）", "dr", True),

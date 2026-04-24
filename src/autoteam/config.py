@@ -50,6 +50,10 @@ CHATGPT_ACCOUNT_ID = os.environ.get("CHATGPT_ACCOUNT_ID", "")
 CPA_URL = os.environ.get("CPA_URL", "")
 CPA_KEY = os.environ.get("CPA_KEY", "")
 
+# Sub2API 配置
+SUB2API_URL = os.environ.get("SUB2API_URL", "")
+SUB2API_ADMIN_KEY = os.environ.get("SUB2API_ADMIN_KEY", "")
+
 # HeroSMS（SMS-Activate 兼容）配置
 HERO_SMS_BASE_URL = _get_str_env("HERO_SMS_BASE_URL", "https://hero-sms.com/stubs/handler_api.php")
 HERO_SMS_API_KEY = _get_str_env("HERO_SMS_API_KEY", "")

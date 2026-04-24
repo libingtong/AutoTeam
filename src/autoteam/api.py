@@ -83,6 +83,8 @@ class SetupConfig(BaseModel):
     OUTLOOK_REFRESH_TOKEN: str = ""
     CPA_URL: str = "http://127.0.0.1:8317"
     CPA_KEY: str = ""
+    SUB2API_URL: str = ""
+    SUB2API_ADMIN_KEY: str = ""
     HERO_SMS_API_KEY: str = ""
     HERO_SMS_COUNTRY: str = "52"
     HERO_SMS_SERVICE: str = "dr"
@@ -2092,6 +2094,15 @@ def post_sync_from_cpa():
 
     result = sync_from_cpa()
     return {"message": "已从 CPA 同步到本地", "result": result}
+
+
+@app.post("/api/sync/sub2api")
+def post_sync_sub2api():
+    """同步 active 认证文件到 Sub2API。"""
+    from autoteam.sub2api_sync import sync_to_sub2api
+
+    result = sync_to_sub2api()
+    return {"message": "已同步到 Sub2API", "result": result}
 
 
 @app.post("/api/sync/accounts")
